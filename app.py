@@ -913,7 +913,7 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
             previous = lineage
             genus_name = genus[-1]
             genus_name = str(genus_name) if pd.notna(genus_name) else "Onbekend"
-            with st.expander(f"{genus_name} — {len(group)} soorten", expanded=False):
+            with st.expander(f"{genus_name} — {len(group)} soorten", expanded=True):
                 render_cards(group)
 
 
