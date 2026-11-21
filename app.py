@@ -793,7 +793,7 @@ def fetch_personal_area_species(username, geometry_json, taxon_id=None, exclude_
 def show_species_grid(frame, include_personal=False, highlight_unseen=False,
                       seen_here=None, key="species", pdf_meta=None,
                       pdf_sort="Aantal waarnemingen", pdf_minimum=1,
-                      pdf_username="", personal_ready=False):
+                      pdf_username="", personal_ready=False, grouped=False):
     # Reserve the top position while reading the slider before building exports.
     export_controls = st.container()
     maximum = len(frame)
@@ -805,6 +805,8 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
     if include_personal:
         columns.append("Mijn waarnemingen wereldwijd")
     columns += ["Familie", "Orde"]
+    if grouped:
+        columns += ["Subfamilie", "Geslacht"]
     with export_controls:
         csv_col, pdf_col = st.columns(2)
         with csv_col:
@@ -859,42 +861,66 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
     if frame.empty:
         st.info("Binnen deze filters zijn geen soorten gevonden.")
         return
-    cards = []
-    for _, row in frame.head(shown).iterrows():
-        name = html.escape(str(row.get("Engelse naam") or row.get("Wetenschappelijke naam") or "Unknown species"))
-        scientific = html.escape(str(row.get("Wetenschappelijke naam") or ""))
-        photo_url = html.escape(str(row.get("Foto") or ""), quote=True)
-        taxon_url = html.escape(str(row.get("iNaturalist") or "#"), quote=True)
-        observations = int(row.get("Waarnemingen in gebied") or 0)
-        personal = int(row.get("Mijn waarnemingen wereldwijd") or 0)
-        border_class, _ = species_border(row, seen_here, highlight_unseen)
-        card_class = "species-card" + (f" {border_class}" if border_class else "")
-        photo = (
-            f'<img class="species-photo" src="{photo_url}" alt="{name}" loading="lazy">'
-            if photo_url else '<div class="species-photo-empty">🌿</div>'
-        )
-        personal_pill = (
-            f'<span class="species-pill">Mijn totaal: {personal:,}</span>'
-            if include_personal else ""
-        )
-        cards.append(
-            f'<article class="{card_class}">'
-            f'<a href="{taxon_url}" target="_blank" rel="noopener">{photo}'
-            '<div class="species-body">'
-            f'<div class="species-name">{name}</div>'
-            f'<div class="species-scientific">{scientific}</div>'
-            '<div class="species-stats">'
-            f'<span class="species-pill">{observations:,} in gebied</span>{personal_pill}'
-            '</div>'
-            '</div></a></article>'
-        )
-    st.markdown('<div class="species-grid">' + "".join(cards) + '</div>', unsafe_allow_html=True)
+    def render_cards(rows):
+        cards = []
+        for _, row in rows.iterrows():
+            name = html.escape(str(row.get("Engelse naam") or row.get("Wetenschappelijke naam") or "Unknown species"))
+            scientific = html.escape(str(row.get("Wetenschappelijke naam") or ""))
+            photo_url = html.escape(str(row.get("Foto") or ""), quote=True)
+            taxon_url = html.escape(str(row.get("iNaturalist") or "#"), quote=True)
+            observations = int(row.get("Waarnemingen in gebied") or 0)
+            personal = int(row.get("Mijn waarnemingen wereldwijd") or 0)
+            border_class, _ = species_border(row, seen_here, highlight_unseen)
+            card_class = "species-card" + (f" {border_class}" if border_class else "")
+            photo = (
+                f'<img class="species-photo" src="{photo_url}" alt="{name}" loading="lazy">'
+                if photo_url else '<div class="species-photo-empty">🌿</div>'
+            )
+            personal_pill = (
+                f'<span class="species-pill">Mijn totaal: {personal:,}</span>'
+                if include_personal else ""
+            )
+            cards.append(
+                f'<article class="{card_class}">'
+                f'<a href="{taxon_url}" target="_blank" rel="noopener">{photo}'
+                '<div class="species-body">'
+                f'<div class="species-name">{name}</div>'
+                f'<div class="species-scientific">{scientific}</div>'
+                '<div class="species-stats">'
+                f'<span class="species-pill">{observations:,} in gebied</span>{personal_pill}'
+                '</div>'
+                '</div></a></article>'
+            )
+        st.markdown('<div class="species-grid">' + "".join(cards) + '</div>', unsafe_allow_html=True)
+
+    if not grouped:
+        render_cards(visible)
+    else:
+        # Group on scientific names, so translations do not split taxa.
+        hierarchy = ["Rijk", "Stam", "Klasse", "Orde", "Familie", "Subfamilie"]
+        previous = None
+        for genus, group in visible.groupby(
+            [f"{rank} wetenschappelijk" for rank in hierarchy] + ["Geslacht wetenschappelijk"],
+            sort=False, dropna=False,
+        ):
+            lineage = genus[:-1]
+            for level, (rank, value) in enumerate(zip(hierarchy, lineage)):
+                if previous is None or value != previous[level] or lineage[:level] != previous[:level]:
+                    if rank in ("Familie", "Subfamilie"):
+                        st.markdown(f"{'####' if rank == 'Familie' else '#####'} {rank}: {html.escape(str(value))}")
+                    elif rank == "Orde":
+                        st.markdown(f"#### {rank}: {html.escape(str(value))}")
+            previous = lineage
+            genus_name = genus[-1]
+            genus_name = str(genus_name) if pd.notna(genus_name) else "Onbekend"
+            with st.expander(f"{genus_name} — {len(group)} soorten", expanded=False):
+                render_cards(group)
 
 
 init_state()
 restore_remembered_area()
 
-st.markdown('<span class="release-badge">Versie 1.21 · compact PDF-overzicht</span>', unsafe_allow_html=True)
+st.markdown('<span class="release-badge">Versie 1.22 · taxonomische groepen</span>', unsafe_allow_html=True)
 st.title("🧭 Biodiversiteit Verkenner")
 st.markdown(
     '<div class="intro"><b>Ontdek natuurgebieden waar je nog niet bent geweest.</b><br>'
@@ -1188,7 +1214,7 @@ if frame is not None:
             "Sorteer soorten op",
             ["Aantal waarnemingen", "Taxonomie (rijk → soort)"],
             key="species_overview_sort",
-            help="Taxonomie groepeert op rijk, stam, klasse, orde, familie en geslacht; "
+            help="Taxonomie groepeert op rijk, stam, klasse, orde, familie, subfamilie en geslacht; "
                  "binnen elke groep alfabetisch op de wetenschappelijke naam.",
         )
     with minimum_col:
@@ -1277,10 +1303,11 @@ if frame is not None:
         pdf_minimum=minimum_observations,
         pdf_username=username,
         personal_ready=personal_ready,
+        grouped=(sort_by != "Aantal waarnemingen"),
     )
 
 st.divider()
 st.caption(
-    "Biodiversiteit Verkenner 1.21 · openbare gegevens van iNaturalist · "
+    "Biodiversiteit Verkenner 1.22 · openbare gegevens van iNaturalist · "
     "je gebruikersnaam wordt alleen gebruikt om openbare waarnemingen te vergelijken."
 )
