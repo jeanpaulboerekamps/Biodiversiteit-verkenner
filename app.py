@@ -806,7 +806,7 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
         columns.append("Mijn waarnemingen wereldwijd")
     columns += ["Familie", "Orde"]
     if grouped:
-        columns += ["Subfamilie", "Geslacht"]
+        columns += ["Subfamilie", "Tribus", "Subtribus", "Geslacht"]
     with export_controls:
         csv_col, pdf_col = st.columns(2)
         with csv_col:
@@ -897,7 +897,7 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
         render_cards(visible)
     else:
         # Group on scientific names, so translations do not split taxa.
-        hierarchy = ["Rijk", "Stam", "Klasse", "Orde", "Familie", "Subfamilie"]
+        hierarchy = ["Rijk", "Stam", "Klasse", "Orde", "Familie", "Subfamilie", "Tribus", "Subtribus"]
         previous = None
         for genus, group in visible.groupby(
             [f"{rank} wetenschappelijk" for rank in hierarchy] + ["Geslacht wetenschappelijk"],
@@ -906,7 +906,7 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
             lineage = genus[:-1]
             for level, (rank, value) in enumerate(zip(hierarchy, lineage)):
                 if previous is None or value != previous[level] or lineage[:level] != previous[:level]:
-                    if rank in ("Familie", "Subfamilie"):
+                    if rank in ("Familie", "Subfamilie", "Tribus", "Subtribus"):
                         st.markdown(f"{'####' if rank == 'Familie' else '#####'} {rank}: {html.escape(str(value))}")
                     elif rank == "Orde":
                         st.markdown(f"#### {rank}: {html.escape(str(value))}")
@@ -920,7 +920,7 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
 init_state()
 restore_remembered_area()
 
-st.markdown('<span class="release-badge">Versie 1.22 · taxonomische groepen</span>', unsafe_allow_html=True)
+st.markdown('<span class="release-badge">Versie 1.23 · tribus en subtribus</span>', unsafe_allow_html=True)
 st.title("🧭 Biodiversiteit Verkenner")
 st.markdown(
     '<div class="intro"><b>Ontdek natuurgebieden waar je nog niet bent geweest.</b><br>'
@@ -1214,7 +1214,7 @@ if frame is not None:
             "Sorteer soorten op",
             ["Aantal waarnemingen", "Taxonomie (rijk → soort)"],
             key="species_overview_sort",
-            help="Taxonomie groepeert op rijk, stam, klasse, orde, familie, subfamilie en geslacht; "
+            help="Taxonomie groepeert op rijk, stam, klasse, orde, familie, subfamilie, tribus, subtribus en geslacht; "
                  "binnen elke groep alfabetisch op de wetenschappelijke naam.",
         )
     with minimum_col:

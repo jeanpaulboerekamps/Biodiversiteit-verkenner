@@ -15,6 +15,8 @@ TAXONOMY_RANKS = (
     ("order", "Orde"),
     ("family", "Familie"),
     ("subfamily", "Subfamilie"),
+    ("tribe", "Tribus"),
+    ("subtribe", "Subtribus"),
     ("genus", "Geslacht"),
 )
 
