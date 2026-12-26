@@ -62,6 +62,12 @@ class Background:
                     spec BLOB NOT NULL, generation TEXT NOT NULL, created REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS run_signature ON runs(signature, created);
+                CREATE TABLE IF NOT EXISTS saved_areas (
+                    id TEXT PRIMARY KEY, payload BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS views (
+                    run_id TEXT PRIMARY KEY, payload BLOB NOT NULL
+                );
             """)
 
     def connect(self):
@@ -167,6 +173,33 @@ class Background:
     def submit_stage(self, key, fn, gen):
         if self.status(key)[0] in ("waiting", "running"):
             self.submit("stage:" + key, lambda: self.run_stage(key, fn, gen))
+
+    def save_area(self, name, geometry):
+        """Short durable URL token; never put a long polygon in the browser URL."""
+        area_id = fingerprint("area-v1", name, geometry)
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR IGNORE INTO saved_areas VALUES (?, ?)",
+                       (area_id, pack({"name": name, "geometry": geometry})))
+        return area_id
+
+    def get_area(self, area_id):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT payload FROM saved_areas WHERE id=?", (area_id,)).fetchone()
+        return unpack(row[0]) if row else None
+
+    def get_view(self, run_id):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT payload FROM views WHERE run_id=?", (run_id,)).fetchone()
+        return unpack(row[0]) if row else {}
+
+    def set_view(self, run_id, key, value):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT payload FROM views WHERE run_id=?", (run_id,)).fetchone()
+            view = unpack(row[0]) if row else {}
+            if view.get(key) != value:
+                view[key] = value
+                db.execute("INSERT OR REPLACE INTO views VALUES (?, ?)", (run_id, pack(view)))
 
     def get_run(self, run_id):
         with closing(self.connect()) as db:

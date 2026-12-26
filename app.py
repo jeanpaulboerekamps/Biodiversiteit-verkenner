@@ -10,7 +10,6 @@ import zlib
 import folium
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 from folium.plugins import Draw
 from shapely.geometry import shape
 from streamlit_folium import st_folium
@@ -66,11 +65,7 @@ div.stButton > button, div.stDownloadButton > button {
 .species-stats {display:flex;gap:.45rem;flex-wrap:wrap;margin-bottom:.55rem}
 .species-pill {font-size:.78rem;padding:.2rem .45rem;border-radius:999px;
   background:rgba(33,150,243,.12)}
-[data-testid="stFileUploaderDropzone"] {padding:.15rem 0;border:0;background:transparent}
-[data-testid="stFileUploaderDropzoneInstructions"] {display:none}
-[data-testid="stFileUploaderDropzone"] button {font-size:0;min-height:46px}
-[data-testid="stFileUploaderDropzone"] button::after {content:"Kies gebied";font-size:1rem}
-[data-testid="stFileUploaderFile"] {display:none}
+[data-testid="stFileUploaderDropzone"] button {min-height:46px}
 [data-testid="stCheckbox"] [data-baseweb="checkbox"] > div {border-radius:50% !important}
 @media (max-width:768px){.block-container{padding-left:.8rem;padding-right:.8rem}}
 @media (max-width:540px){.species-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem}
@@ -86,19 +81,37 @@ def init_state():
     defaults = {
         "areas": {}, "active_area": None, "show_area_creator": False,
         "taxon_candidates": [], "selected_species_group": "Alle soortgroepen",
-        "focus_username": True, "last_area_upload": None,
-        "active_run_id": None, "resume_checked": False,
+        "last_area_upload": None, "upload_generation": 0,
+        "active_run_id": None, "resume_checked": False, "taxon_search_key": None,
+        "selected_taxon_value": None, "active_view": {},
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
 
-def clear_results():
-    # Detach the overview, not the background job or its durable checkpoints.
+def update_url(area_id, run_id=None):
+    """One URL update per explicit action; do not touch the URL during polling."""
+    params = st.query_params.to_dict()
+    for key in ("gebied", "verkenning", "sortering", "minimum", "kaarten", "pdf"):
+        params.pop(key, None)
+    if area_id:
+        params["gebied"] = area_id
+    if run_id:
+        params["verkenning"] = run_id
+    if params != st.query_params.to_dict():
+        st.query_params.from_dict(params)
+
+
+def activate_area(name, geometry):
+    st.session_state.areas[name] = geometry
+    st.session_state.active_area = name
+    st.session_state.active_area_choice = name
     st.session_state.active_run_id = None
-    if "verkenning" in st.query_params:
-        del st.query_params["verkenning"]
+    st.session_state.active_view = {}
+    st.session_state.pop("missing_saved_run", None)
+    area_id = store().save_area(name, geometry)
+    update_url(area_id)
 
 
 def restore_run():
@@ -128,44 +141,49 @@ def restore_run():
     if spec["selected_taxon"]:
         st.session_state.taxon_candidates = [spec["selected_taxon"]]
         st.session_state.selected_taxon_option = spec["selected_taxon"]
+        st.session_state.selected_taxon_value = spec["selected_taxon"]
+    st.session_state.active_area_choice = spec["area"]
+    restore_view(run_id)
+
+
+def restore_view(run_id):
+    view = store().get_view(run_id)
+    # Backwards compatibility with bookmarked 1.24 result URLs.
+    for key in ("sortering", "minimum", "kaarten", "pdf"):
+        if key not in view and key in st.query_params:
+            view[key] = st.query_params[key]
+            store().set_view(run_id, key, view[key])
+    st.session_state.active_view = view
     st.session_state.species_overview_sort = (
-        "Taxonomie (rijk → soort)" if st.query_params.get("sortering") == "tax" else "Aantal waarnemingen")
+        "Taxonomie (rijk → soort)" if view.get("sortering") == "tax" else "Aantal waarnemingen")
     for param, key, low, default in (
         ("minimum", "species_overview_minimum", 1, 1),
         ("kaarten", "limit_mijn_ervaring_per_soort", 10, 50),
     ):
         try:
-            st.session_state[key] = max(low, int(st.query_params.get(param, default)))
+            st.session_state[key] = max(low, int(view.get(param, default)))
         except (ValueError, TypeError):
             st.session_state[key] = default
-    st.session_state.focus_username = False
 
 
 def remember_view(param, value):
-    if st.query_params.get(param) != str(value):
-        st.query_params[param] = str(value)
-
-
-# Status snapshots are scoped to one full Streamlit run, not shared across sessions.
-watched = {}
-reschedulers = []
-
-
-def observe_task(key):
-    state = store().status(key)
-    watched[key] = state
-    return state
+    view = st.session_state.active_view
+    if view.get(param) != value:
+        view[param] = value
+        run_id = st.session_state.active_run_id
+        if run_id:
+            store().set_view(run_id, param, value)
 
 
 def show_task_status(key, label, retry):
-    state, detail = observe_task(key)
+    state, detail = store().status(key)
     if state == "done":
         st.caption(f"✓ {label} · opgeslagen {pd.Timestamp(detail, unit='s', tz='UTC').tz_convert('Europe/Amsterdam'):%d-%m %H:%M}")
     elif state == "error":
         st.warning(f"{label} kon niet worden afgerond: {detail}")
         if st.button("Opnieuw proberen", key=retry):
             store().clear_error(key)
-            st.rerun()
+            st.caption("De taak wordt bij de volgende update hervat.")
     else:
         st.caption(("⏳ " if state == "running" else "◷ ") + label + (" wordt berekend…" if state == "running" else " staat in de wachtrij…"))
     return state
@@ -177,6 +195,8 @@ def select_species_group(selected_label):
     for index, label in enumerate(SPECIES_GROUPS):
         st.session_state[f"species_group_{index}"] = label == selected_label
     st.session_state.taxon_candidates = []
+    st.session_state.taxon_search_key = None
+    st.session_state.selected_taxon_value = None
     st.session_state.pop("selected_taxon_option", None)
 
 
@@ -210,17 +230,6 @@ def normalize_geometry_longitudes(geometry):
     return normalized
 
 
-def remember_area(name, geometry):
-    """Keep the active area in the URL so it survives a sleeping app session."""
-    try:
-        geometry = normalize_geometry_longitudes(geometry)
-        payload = json.dumps({"name": name, "geometry": geometry}, separators=(",", ":"))
-        token = base64.urlsafe_b64encode(zlib.compress(payload.encode("utf-8"), 9)).decode().rstrip("=")
-        st.query_params["gebied"] = token
-    except Exception:
-        pass
-
-
 def restore_remembered_area():
     if st.session_state.areas:
         return
@@ -228,8 +237,11 @@ def restore_remembered_area():
     if not token:
         return
     try:
-        padded = token + "=" * (-len(token) % 4)
-        payload = json.loads(zlib.decompress(base64.urlsafe_b64decode(padded)).decode("utf-8"))
+        payload = store().get_area(token)
+        if payload is None:
+            # 1.23/1.24 links encoded compressed GeoJSON directly.
+            padded = token + "=" * (-len(token) % 4)
+            payload = json.loads(zlib.decompress(base64.urlsafe_b64decode(padded)).decode("utf-8"))
         name = str(payload["name"])
         geometry = normalize_geometry_longitudes(payload["geometry"])
         restored = shape(geometry)
@@ -237,34 +249,9 @@ def restore_remembered_area():
             return
         st.session_state.areas[name] = geometry
         st.session_state.active_area = name
+        st.session_state.active_area_choice = name
     except Exception:
         pass
-
-
-def focus_username_once():
-    if not st.session_state.focus_username:
-        return
-    components.html(
-        """
-        <script>
-        let attempts = 0;
-        const timer = setInterval(() => {
-          attempts += 1;
-          try {
-            const input = [...window.parent.document.querySelectorAll('input')]
-              .find(el => el.getAttribute('aria-label') === 'Openbare iNaturalist-gebruikersnaam');
-            if (input) {
-              input.focus();
-              clearInterval(timer);
-            }
-          } catch (e) { clearInterval(timer); }
-          if (attempts > 20) clearInterval(timer);
-        }, 100);
-        </script>
-        """,
-        height=0,
-    )
-    st.session_state.focus_username = False
 
 
 def area_geojson(name, geometry):
@@ -315,7 +302,7 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
             st.download_button(
                 "⬇️ Tabel downloaden als CSV",
                 frame[columns].to_csv(index=False).encode("utf-8-sig"),
-                file_name=f"{key}.csv", mime="text/csv", key=f"csv_{key}",
+                file_name=f"{key}.csv", mime="text/csv", key=f"csv_{key}", on_click="ignore",
             )
         if pdf_meta is not None and not pdf_available:
             with pdf_col:
@@ -339,7 +326,7 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
                     "unseen": int((frame["Mijn waarnemingen wereldwijd"] == 0).sum()) if include_personal else 0,
                 },
             )
-            requested = st.query_params.get("pdf") == pdf_key
+            requested = st.session_state.active_view.get("pdf") == pdf_key
             with pdf_col:
                 state, _ = store().status(pdf_key)
                 if state == "done":
@@ -347,23 +334,21 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
                     st.download_button(
                         "⬇️ Fotokaarten als PDF downloaden", base64.b64decode(cached["pdf"]),
                         file_name=f"biodiversiteit-{safe_area}.pdf", mime="application/pdf",
-                        key=f"pdf_{key}",
+                        key=f"pdf_{key}", on_click="ignore",
                     )
                     if cached["failed"]:
                         st.warning(f"{cached['failed']} foto(s) konden niet worden geladen.")
                         if st.button("Foto’s opnieuw proberen", key=f"retry_pdf_{key}"):
                             store().invalidate(pdf_key)
                             remember_view("pdf", pdf_key)
-                            st.rerun()
+                            ensure_pdf(pdf_key, visible_json, pdf_meta, kwargs, "shared")
                 else:
                     if not requested and st.button("📄 Fotokaarten als PDF maken", key=f"prepare_pdf_{key}"):
                         remember_view("pdf", pdf_key)
                         requested = True
                     if requested:
                         ensure_pdf(pdf_key, visible_json, pdf_meta, kwargs, "shared")
-                        reschedulers.append(lambda: ensure_pdf(pdf_key, visible_json, pdf_meta, kwargs, "shared"))
-                        if show_task_status(pdf_key, f"PDF met {shown} fotokaarten", f"retry_pdf_error_{key}") == "done":
-                            st.rerun()
+                        show_task_status(pdf_key, f"PDF met {shown} fotokaarten", f"retry_pdf_error_{key}")
         st.caption(f"PDF: de {shown} zichtbare fotokaarten, met dezelfde volgorde en gekleurde randen. CSV: alle {maximum} gefilterde soorten.")
     if frame.empty:
         st.info("Binnen deze filters zijn geen soorten gevonden.")
@@ -425,10 +410,10 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
 
 
 init_state()
-restore_remembered_area()
 restore_run()
+restore_remembered_area()
 
-st.markdown('<span class="release-badge">Versie 1.24 · hervatbare achtergrondtaken</span>', unsafe_allow_html=True)
+st.markdown('<span class="release-badge">Versie 1.25 · stabiel verkennen</span>', unsafe_allow_html=True)
 st.title("🧭 Biodiversiteit Verkenner")
 st.markdown(
     '<div class="intro"><b>Ontdek natuurgebieden waar je nog niet bent geweest.</b><br>'
@@ -437,69 +422,61 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+def reset_area_picker():
+    st.session_state.upload_generation += 1
+    st.session_state.last_area_upload = None
+
+
 pick_col, new_col = st.columns([3, 1])
 with pick_col:
     uploaded = st.file_uploader(
         "Selecteer een bewaard gebied",
         type=["geojson", "json"],
-        key="explorer_area_upload",
+        key=f"explorer_area_upload_{st.session_state.upload_generation}",
     )
+    st.button("Gebied opnieuw kiezen", key="reset_area_picker", on_click=reset_area_picker,
+              help="Maakt de bestandskiezer leeg, zonder je actieve gebied of bewaarde verkenning te wissen.")
 with new_col:
     st.write("")
     if st.button("➕ Nieuw gebied maken", key="toggle_area_creator"):
         st.session_state.show_area_creator = not st.session_state.show_area_creator
 
-if uploaded is not None:
-    upload_key = (uploaded.name, uploaded.size)
+if uploaded is None:
+    st.session_state.last_area_upload = None
+else:
+    raw = uploaded.getvalue()
+    upload_key = hashlib.sha256(raw).hexdigest()
     if st.session_state.last_area_upload != upload_key:
+        # Remember the processed bytes, even if they are invalid, to avoid
+        # repeatedly importing the same file or resetting the active area.
+        st.session_state.last_area_upload = upload_key
         try:
-            payload = json.loads(uploaded.getvalue().decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8-sig"))
             features = (
                 payload.get("features") or []
                 if payload.get("type") == "FeatureCollection"
                 else [payload] if payload.get("type") == "Feature" else []
             )
+            if payload.get("type") in ("Polygon", "MultiPolygon"):
+                features = [{"geometry": payload, "properties": {"name": uploaded.name.rsplit(".", 1)[0]}}]
             imported = []
             for number, feature in enumerate(features, 1):
                 geometry = normalize_geometry_longitudes(feature.get("geometry"))
                 if not geometry:
                     continue
-                name = str((feature.get("properties") or {}).get("name") or f"Gebied {number}").strip()
+                polygon = shape(geometry)
+                if polygon.is_empty or not polygon.is_valid or polygon.geom_type not in ("Polygon", "MultiPolygon"):
+                    continue
+                name = str((feature.get("properties") or {}).get("name") or f"Gebied {number}").strip() or f"Gebied {number}"
                 st.session_state.areas[name] = geometry
                 imported.append(name)
             if not imported:
                 st.warning("In dit bestand is geen bruikbaar gebied gevonden.")
             else:
-                st.session_state.active_area = imported[0]
-                st.session_state.last_area_upload = upload_key
-                remember_area(imported[0], st.session_state.areas[imported[0]])
-                clear_results()
-                st.rerun()
+                activate_area(imported[0], st.session_state.areas[imported[0]])
+                st.success(f"Gebied geladen: {imported[0]}")
         except Exception as exc:
             st.error(f"Dit GeoJSON-bestand kon niet worden geopend: {exc}")
-
-if st.session_state.areas:
-    names = list(st.session_state.areas)
-    current = st.session_state.active_area if st.session_state.active_area in names else names[0]
-    if len(names) > 1:
-        selected_area = st.selectbox("Actief gebied", names, index=names.index(current))
-        if selected_area != st.session_state.active_area:
-            st.session_state.active_area = selected_area
-            remember_area(selected_area, st.session_state.areas[selected_area])
-            clear_results()
-            st.rerun()
-    else:
-        st.session_state.active_area = current
-    st.markdown(
-        f'<div class="active-area"><b>Actief gebied:</b> {html.escape(st.session_state.active_area)}</div>',
-        unsafe_allow_html=True,
-    )
-    st.download_button(
-        "💾 Actief gebied op schijf bewaren",
-        area_geojson(st.session_state.active_area, st.session_state.areas[st.session_state.active_area]),
-        area_filename(st.session_state.active_area),
-        "application/geo+json",
-    )
 
 if st.session_state.show_area_creator:
     with st.container(border=True):
@@ -548,12 +525,35 @@ if st.session_state.show_area_creator:
             elif not geometry:
                 st.error("Teken eerst een gebied op de kaart.")
             else:
-                st.session_state.areas[clean_name] = geometry
-                st.session_state.active_area = clean_name
-                remember_area(clean_name, geometry)
+                activate_area(clean_name, geometry)
                 st.session_state.show_area_creator = False
-                clear_results()
                 st.rerun()
+
+if st.session_state.areas:
+    names = list(st.session_state.areas)
+    current = st.session_state.active_area if st.session_state.active_area in names else names[0]
+    if len(names) > 1:
+        if st.session_state.get("active_area_choice") not in names:
+            st.session_state.active_area_choice = current
+        selected_area = st.selectbox("Actief gebied", names, key="active_area_choice")
+        if selected_area != current:
+            # The selectbox key cannot be changed after it was instantiated.
+            st.session_state.active_area = selected_area
+            st.session_state.active_run_id = None
+            st.session_state.active_view = {}
+            update_url(store().save_area(selected_area, st.session_state.areas[selected_area]))
+    else:
+        st.session_state.active_area = current
+    st.markdown(
+        f'<div class="active-area"><b>Actief gebied:</b> {html.escape(st.session_state.active_area)}</div>',
+        unsafe_allow_html=True,
+    )
+    st.download_button(
+        "💾 Actief gebied op schijf bewaren",
+        area_geojson(st.session_state.active_area, st.session_state.areas[st.session_state.active_area]),
+        area_filename(st.session_state.active_area),
+        "application/geo+json", on_click="ignore",
+    )
 
 st.divider()
 st.subheader("Zoekperiode en persoonlijke vergelijking")
@@ -570,7 +570,6 @@ with username_col:
 with years_col:
     year_range = st.slider("Jaren", 2008, current_year,
                            (max(2008, current_year - 9), current_year), key="explorer_years")
-focus_username_once()
 
 st.markdown("**Maanden van het jaar**")
 month_columns = st.columns(4)
@@ -623,29 +622,57 @@ with st.form("taxon_search_form", clear_on_submit=False):
         search_taxon = st.form_submit_button("Zoeken", use_container_width=True)
 if search_taxon:
     st.session_state.pop("selected_taxon_option", None)
-    if len(taxon_query.strip()) < 2:
-        st.session_state.taxon_candidates = []
+    st.session_state.selected_taxon_value = None
+    st.session_state.taxon_candidates = []
+    st.session_state.taxon_search_key = None
+    query = taxon_query.strip()
+    if len(query) < 2:
         st.warning("Typ minimaal twee tekens om te zoeken.")
     else:
-        with st.spinner("Ordes en families zoeken…"):
-            st.session_state.taxon_candidates = search_orders_and_families(taxon_query)
-        if not st.session_state.taxon_candidates:
-            st.warning("Geen orde of familie gevonden. Probeer een andere naam.")
+        lookup_key = stage_key("shared", "taxon-search", query.casefold())
+        st.session_state.taxon_search_key = lookup_key
+        st.session_state.taxon_search_query = query
+        store().submit_stage(lookup_key, lambda: search_orders_and_families(query), "shared")
 
-selected_taxon = None
-if st.session_state.taxon_candidates:
-    st.success(f"{len(st.session_state.taxon_candidates)} zoekresulta(a)t(en) gevonden.")
-    candidate_options = [None] + st.session_state.taxon_candidates
-    selected_taxon = st.selectbox(
-        "Welke orde of familie wil je gebruiken?",
-        candidate_options,
-        key="selected_taxon_option",
-        format_func=lambda item: (
-            "Geen – gebruik alleen de hoofdgroep"
-            if item is None
-            else f"{item['label']} · {item['rank']}"
-        ),
-    )
+
+@st.fragment(run_every=4 if st.session_state.taxon_search_key and store().status(st.session_state.taxon_search_key)[0] in ("waiting", "running") else None)
+def render_taxon_search():
+    lookup_key = st.session_state.taxon_search_key
+    if lookup_key:
+        state, detail = store().status(lookup_key)
+        if state == "error":
+            st.warning(f"Zoeken naar ordes en families is mislukt: {detail}")
+            if st.button("Zoekopdracht opnieuw proberen", key="retry_taxon_search"):
+                store().clear_error(lookup_key)
+                query = st.session_state.taxon_search_query
+                store().submit_stage(lookup_key, lambda: search_orders_and_families(query), "shared")
+                st.rerun()
+        elif state != "done":
+            st.caption("⏳ Ordes en families zoeken op de achtergrond…")
+        else:
+            st.session_state.taxon_candidates = store().get(lookup_key) or []
+            if not st.session_state.taxon_candidates:
+                st.warning("Geen orde of familie gevonden. Probeer een andere naam.")
+    if st.session_state.taxon_candidates:
+        st.success(f"{len(st.session_state.taxon_candidates)} zoekresulta(a)t(en) gevonden.")
+        candidate_options = [None] + st.session_state.taxon_candidates
+        selected = st.selectbox(
+            "Welke orde of familie wil je gebruiken?",
+            candidate_options, key="selected_taxon_option",
+            format_func=lambda item: (
+                "Geen – gebruik alleen de hoofdgroep"
+                if item is None
+                else f"{item['label']} · {item['rank']}"
+            ),
+        )
+        if selected != st.session_state.selected_taxon_value:
+            st.session_state.selected_taxon_value = selected
+            # Recompute the outer search filters only on an explicit selection.
+            st.rerun()
+
+
+render_taxon_search()
+selected_taxon = st.session_state.selected_taxon_value
 
 active_area = st.session_state.active_area
 can_explore = bool(active_area and active_area in st.session_state.areas and selected_months)
@@ -668,166 +695,168 @@ go_col, refresh_col = st.columns(2)
 with go_col:
     start = st.button("🔎 Gebied verkennen", type="primary", disabled=current_spec is None)
 with refresh_col:
-    refresh = st.button("↻ Actuele gegevens ophalen", disabled=current_spec is None or busy,
+    refresh = st.button("↻ Actuele gegevens ophalen", disabled=current_spec is None,
                         help="Start een nieuwe berekening met actuele iNaturalist-gegevens. Eerdere resultaten blijven bewaard.")
+if refresh and busy:
+    st.info("Deze verkenning wordt nog berekend. Laat de huidige taak eerst afronden.")
+    refresh = False
 if start or refresh:
     run = store().find_or_create_run(current_spec, refresh=refresh)
     st.session_state.active_run_id = run["id"]
-    remember_area(current_spec["area"], current_spec["geometry"])
-    remember_view("verkenning", run["id"])
+    restore_view(run["id"])
+    update_url(store().save_area(current_spec["area"], current_spec["geometry"]), run["id"])
     st.session_state.pop("missing_saved_run", None)
+    same_search = True
     ensure_run(run)
-    st.rerun()
 
 if st.session_state.get("missing_saved_run"):
     st.warning("De vorige verkenning is niet meer op de server opgeslagen. Kies de zoekinstellingen en klik opnieuw op Gebied verkennen.")
 
-frame = None
-if run:
-    ensure_run(run)
-    spec = run["spec"]
-    keys = stage_keys(run)
-    with st.container(border=True):
-        st.markdown(f"**Verkenning: {spec['area']} · {spec['context'] or 'Alle soortgroepen'}**")
-        month_text = ", ".join(MONTHS[m] for m in spec["months"])
-        st.caption(f"{spec['years'][0]}–{spec['years'][1]} · {month_text} · {spec['quality_label']}"
-                   + (f" · {spec['username']}" if spec["username"] else ""))
-        st.caption("Berekeningen lopen op de server door terwijl je verder werkt. Bewaar deze pagina-URL om later op exact dezelfde verkenning terug te komen.")
-        if not same_search:
-            st.info("De invoer is gewijzigd. Onderstaande resultaten horen nog bij de bewaarde zoekopdracht. Klik op Gebied verkennen om de nieuwe selectie te starten.")
-        area_state = show_task_status(keys["area"], "Soorten en aantallen in het gebied", "retry_area")
+# Auto-refresh only this result section. Never rerun the file picker or
+# search form when a background stage changes state.
+auto_update = st.checkbox("Resultaten automatisch bijwerken", value=True, key="auto_update",
+                          help="Zet dit eventueel uit als je rustig wilt bladeren. Berekeningen blijven doorgaan.")
+@st.fragment(run_every=5 if run and auto_update else None)
+def render_results():
+    frame = None
+    run = store().get_run(st.session_state.active_run_id) if st.session_state.active_run_id else None
+    if run:
+        st.button("Resultaten bijwerken", key="manual_results_refresh",
+                  help="Laadt de reeds berekende resultaten; start geen nieuwe berekening.")
+        ensure_run(run)
+        spec = run["spec"]
+        keys = stage_keys(run)
+        with st.container(border=True):
+            st.markdown(f"**Verkenning: {spec['area']} · {spec['context'] or 'Alle soortgroepen'}**")
+            month_text = ", ".join(MONTHS[m] for m in spec["months"])
+            st.caption(f"{spec['years'][0]}–{spec['years'][1]} · {month_text} · {spec['quality_label']}"
+                       + (f" · {spec['username']}" if spec["username"] else ""))
+            st.caption("Berekeningen lopen op de server door terwijl je verder werkt. Bewaar deze pagina-URL om later op exact dezelfde verkenning terug te komen.")
+            if not same_search:
+                st.info("De invoer is gewijzigd. Onderstaande resultaten horen nog bij de bewaarde zoekopdracht. Klik op Gebied verkennen om de nieuwe selectie te starten.")
+            area_state = show_task_status(keys["area"], "Soorten en aantallen in het gebied", "retry_area")
+            if area_state == "done":
+                if "world" in keys:
+                    show_task_status(keys["world"], "Persoonlijke soortenlijst wereldwijd", "retry_world")
+                    show_task_status(keys["local"], "Eigen vondsten binnen de gebiedsgrens", "retry_local")
+            elif area_state != "error":
+                st.caption("De persoonlijke vergelijking start automatisch na de gebiedsberekening.")
         if area_state == "done":
-            if "world" in keys:
-                show_task_status(keys["world"], "Persoonlijke soortenlijst wereldwijd", "retry_world")
-                show_task_status(keys["local"], "Eigen vondsten binnen de gebiedsgrens", "retry_local")
-        elif area_state != "error":
-            st.caption("De persoonlijke vergelijking start automatisch na de gebiedsberekening.")
-    if area_state == "done":
-        data = store().get(keys["area"])
-        frame = dataframe_from_json(data["frame"])
-        meta = {k: spec[k] for k in ("area", "username", "years", "months", "quality_label", "group_label", "selected_taxon")}
-        meta.update({k: data[k] for k in ("api_total", "observation_total", "truncated")})
-        meta["taxon_id"] = spec["params"].get("taxon_id")
-        meta["exclude_taxon_id"] = spec["params"].get("without_taxon_id")
-        result_username = spec["username"]
+            data = store().get(keys["area"])
+            frame = dataframe_from_json(data["frame"])
+            meta = {k: spec[k] for k in ("area", "username", "years", "months", "quality_label", "group_label", "selected_taxon")}
+            meta.update({k: data[k] for k in ("api_total", "observation_total", "truncated")})
+            meta["taxon_id"] = spec["params"].get("taxon_id")
+            meta["exclude_taxon_id"] = spec["params"].get("without_taxon_id")
+            result_username = spec["username"]
 
-if frame is not None:
-    st.divider()
-    filtered = frame.copy()
-    if meta.get("truncated"):
-        st.warning(
-            "De veiligheidsgrens voor een zeer soortenrijk gebied is bereikt. De meest "
-            "waargenomen soorten staan erin, maar zeldzamere soorten kunnen ontbreken."
-        )
-    st.caption(
-        f"Gebaseerd op {meta.get('observation_total', 0):,} waarnemingen binnen de "
-        "kleinste rechthoek om het gekozen gebied in "
-        f"{meta.get('years', ('?', '?'))[0]}–{meta.get('years', ('?', '?'))[1]}. "
-        "Historische waarnemingen geven een kansbeeld, geen garantie dat een soort aanwezig is."
-    )
-    chosen_group = meta.get("selected_taxon", {}).get("label") if meta.get("selected_taxon") else meta.get("group_label")
-    if chosen_group and chosen_group != "Alle soortgroepen":
-        st.info(f"Vooraf geselecteerde soortgroep: **{chosen_group}**")
-
-    st.subheader("Gebiedssoorten met mijn totale aantal waarnemingen")
-    sort_col, minimum_col = st.columns(2)
-    with sort_col:
-        sort_by = st.selectbox(
-            "Sorteer soorten op",
-            ["Aantal waarnemingen", "Taxonomie (rijk → soort)"],
-            key="species_overview_sort",
-            help="Taxonomie groepeert op rijk, stam, klasse, orde, familie, subfamilie, tribus, subtribus en geslacht; "
-                 "binnen elke groep alfabetisch op de wetenschappelijke naam.",
-        )
-    with minimum_col:
-        minimum_observations = st.number_input(
-            "Minimumaantal waarnemingen in gebied",
-            min_value=1, value=1, step=1,
-            key="species_overview_minimum",
-            help="Toon alleen soorten met minstens dit aantal waarnemingen binnen "
-                 "de gekozen jaren, maanden en overige zoekfilters. Geldt ook voor de downloads.",
-        )
-    filtered = filtered[
-        filtered["Waarnemingen in gebied"] >= minimum_observations
-    ].copy()
-    st.caption(f"{len(filtered):,} van {len(frame):,} soorten voldoen aan het minimumaantal.")
-
-    # Personal comparison is attached only when its matching stage is complete.
-    # Until then neither red borders nor a misleading zero total are shown.
-    personal_ready = "world" in keys and store().status(keys["world"])[0] == "done"
-    personal_counts = mapping_from_json(store().get(keys["world"])["counts"]) if personal_ready else {}
-    filtered["Mijn waarnemingen wereldwijd"] = (
-        filtered["species_id"].map(personal_counts).fillna(0).astype(int)
-    )
-    unseen = filtered[~filtered["species_id"].isin(personal_counts)].copy()
-    local_ready = "local" in keys and store().status(keys["local"])[0] == "done"
-    seen_here = mapping_from_json(store().get(keys["local"])) if personal_ready and local_ready else {}
-
-    metric_a, metric_b, metric_c = st.columns(3)
-    metric_a.metric("Soorten in gebied", len(filtered))
-    metric_b.metric("Waarnemingen", int(filtered["Waarnemingen in gebied"].sum()))
-    metric_c.metric("Nog nooit gezien", len(unseen) if personal_ready else "—")
-    if not result_username:
-        st.info("Vul bovenaan je iNaturalist-gebruikersnaam in en start de verkenning.")
-    elif not personal_ready:
-        st.caption("Persoonlijke aantallen en rode randen verschijnen zodra de wereldwijde soortenlijst klaar is.")
-    else:
-        if not local_ready:
-            st.caption("Blauwe en groene randen volgen na de gebiedscontrole.")
+    if frame is not None:
+        st.divider()
+        filtered = frame.copy()
+        if meta.get("truncated"):
+            st.warning(
+                "De veiligheidsgrens voor een zeer soortenrijk gebied is bereikt. De meest "
+                "waargenomen soorten staan erin, maar zeldzamere soorten kunnen ontbreken."
+            )
         st.caption(
-            "Een rode kaartrand betekent dat je de soort nog nooit hebt waargenomen. "
-            "Een blauwe kaartrand betekent dat je de soort uitsluitend binnen "
-            "de getekende grens hebt waargenomen. Groen betekent dat je haar binnen "
-            "én buiten het gebied hebt gezien, ongeacht jaar of maand."
+            f"Gebaseerd op {meta.get('observation_total', 0):,} waarnemingen binnen de "
+            "kleinste rechthoek om het gekozen gebied in "
+            f"{meta.get('years', ('?', '?'))[0]}–{meta.get('years', ('?', '?'))[1]}. "
+            "Historische waarnemingen geven een kansbeeld, geen garantie dat een soort aanwezig is."
         )
-    remember_view("sortering", "tax" if sort_by != "Aantal waarnemingen" else "aantal")
-    remember_view("minimum", minimum_observations)
-    effective_sort = "Aantal waarnemingen"
-    taxonomy_pending = False
-    if sort_by != "Aantal waarnemingen" and not filtered.empty:
-        # Keep taxonomic enrichment independent of personal counts and local borders.
-        taxonomy_json = filtered.drop(columns=["Mijn waarnemingen wereldwijd"]).to_json(orient="split")
-        tax_key = ensure_taxonomy(run, taxonomy_json)
-        reschedulers.append(lambda: ensure_taxonomy(run, taxonomy_json))
-        tax_state = show_task_status(tax_key, "Taxonomie voor de gefilterde soorten", "retry_taxonomy")
-        if tax_state == "done":
-            filtered = dataframe_from_json(store().get(tax_key))
-            filtered["Mijn waarnemingen wereldwijd"] = filtered["species_id"].map(personal_counts).fillna(0).astype(int)
-            effective_sort = sort_by
-        else:
-            taxonomy_pending = tax_state in ("waiting", "running")
-            st.info("In de tussentijd zie je de soorten op aantal waarnemingen.")
-    filtered = sort_species_overview(filtered, effective_sort)
-    show_species_grid(
-        filtered,
-        include_personal=personal_ready,
-        highlight_unseen=personal_ready,
-        seen_here=seen_here,
-        key="mijn_ervaring_per_soort",
-        pdf_meta=meta,
-        pdf_sort=effective_sort,
-        pdf_minimum=minimum_observations,
-        pdf_username=result_username,
-        personal_ready=personal_ready,
-        grouped=(effective_sort != "Aantal waarnemingen"),
-        pdf_available=not taxonomy_pending and all(store().status(k)[0] in ("done", "error") for k in keys.values()),
-    )
+        chosen_group = meta.get("selected_taxon", {}).get("label") if meta.get("selected_taxon") else meta.get("group_label")
+        if chosen_group and chosen_group != "Alle soortgroepen":
+            st.info(f"Vooraf geselecteerde soortgroep: **{chosen_group}**")
 
-# Poll only the little status fragment; render cards again only when a stage changes.
-pending = {key: state for key, state in watched.items() if state[0] in ("waiting", "running")}
-if pending:
-    @st.fragment(run_every=2)
-    def poll_background():
-        if run:
-            ensure_run(run)
-        for resume in reschedulers:
-            resume()
-        if any(store().status(key) != state for key, state in pending.items()):
-            st.rerun()
-    poll_background()
+        st.subheader("Gebiedssoorten met mijn totale aantal waarnemingen")
+        sort_col, minimum_col = st.columns(2)
+        with sort_col:
+            sort_by = st.selectbox(
+                "Sorteer soorten op",
+                ["Aantal waarnemingen", "Taxonomie (rijk → soort)"],
+                key="species_overview_sort",
+                help="Taxonomie groepeert op rijk, stam, klasse, orde, familie, subfamilie, tribus, subtribus en geslacht; "
+                     "binnen elke groep alfabetisch op de wetenschappelijke naam.",
+            )
+        with minimum_col:
+            minimum_observations = st.number_input(
+                "Minimumaantal waarnemingen in gebied",
+                min_value=1, value=1, step=1,
+                key="species_overview_minimum",
+                help="Toon alleen soorten met minstens dit aantal waarnemingen binnen "
+                     "de gekozen jaren, maanden en overige zoekfilters. Geldt ook voor de downloads.",
+            )
+        filtered = filtered[
+            filtered["Waarnemingen in gebied"] >= minimum_observations
+        ].copy()
+        st.caption(f"{len(filtered):,} van {len(frame):,} soorten voldoen aan het minimumaantal.")
+
+        # Personal comparison is attached only when its matching stage is complete.
+        # Until then neither red borders nor a misleading zero total are shown.
+        personal_ready = "world" in keys and store().status(keys["world"])[0] == "done"
+        personal_counts = mapping_from_json(store().get(keys["world"])["counts"]) if personal_ready else {}
+        filtered["Mijn waarnemingen wereldwijd"] = (
+            filtered["species_id"].map(personal_counts).fillna(0).astype(int)
+        )
+        unseen = filtered[~filtered["species_id"].isin(personal_counts)].copy()
+        local_ready = "local" in keys and store().status(keys["local"])[0] == "done"
+        seen_here = mapping_from_json(store().get(keys["local"])) if personal_ready and local_ready else {}
+
+        metric_a, metric_b, metric_c = st.columns(3)
+        metric_a.metric("Soorten in gebied", len(filtered))
+        metric_b.metric("Waarnemingen", int(filtered["Waarnemingen in gebied"].sum()))
+        metric_c.metric("Nog nooit gezien", len(unseen) if personal_ready else "—")
+        if not result_username:
+            st.info("Vul bovenaan je iNaturalist-gebruikersnaam in en start de verkenning.")
+        elif not personal_ready:
+            st.caption("Persoonlijke aantallen en rode randen verschijnen zodra de wereldwijde soortenlijst klaar is.")
+        else:
+            if not local_ready:
+                st.caption("Blauwe en groene randen volgen na de gebiedscontrole.")
+            st.caption(
+                "Een rode kaartrand betekent dat je de soort nog nooit hebt waargenomen. "
+                "Een blauwe kaartrand betekent dat je de soort uitsluitend binnen "
+                "de getekende grens hebt waargenomen. Groen betekent dat je haar binnen "
+                "én buiten het gebied hebt gezien, ongeacht jaar of maand."
+            )
+        remember_view("sortering", "tax" if sort_by != "Aantal waarnemingen" else "aantal")
+        remember_view("minimum", minimum_observations)
+        effective_sort = "Aantal waarnemingen"
+        taxonomy_pending = False
+        if sort_by != "Aantal waarnemingen" and not filtered.empty:
+            # Keep taxonomic enrichment independent of personal counts and local borders.
+            taxonomy_json = filtered.drop(columns=["Mijn waarnemingen wereldwijd"]).to_json(orient="split")
+            tax_key = ensure_taxonomy(run, taxonomy_json)
+            tax_state = show_task_status(tax_key, "Taxonomie voor de gefilterde soorten", "retry_taxonomy")
+            if tax_state == "done":
+                filtered = dataframe_from_json(store().get(tax_key))
+                filtered["Mijn waarnemingen wereldwijd"] = filtered["species_id"].map(personal_counts).fillna(0).astype(int)
+                effective_sort = sort_by
+            else:
+                taxonomy_pending = tax_state in ("waiting", "running")
+                st.info("In de tussentijd zie je de soorten op aantal waarnemingen.")
+        filtered = sort_species_overview(filtered, effective_sort)
+        show_species_grid(
+            filtered,
+            include_personal=personal_ready,
+            highlight_unseen=personal_ready,
+            seen_here=seen_here,
+            key="mijn_ervaring_per_soort",
+            pdf_meta=meta,
+            pdf_sort=effective_sort,
+            pdf_minimum=minimum_observations,
+            pdf_username=result_username,
+            personal_ready=personal_ready,
+            grouped=(effective_sort != "Aantal waarnemingen"),
+            pdf_available=not taxonomy_pending and all(store().status(k)[0] in ("done", "error") for k in keys.values()),
+        )
+
+
+
+render_results()
 
 st.divider()
 st.caption(
-    "Biodiversiteit Verkenner 1.24 · openbare gegevens van iNaturalist · "
+    "Biodiversiteit Verkenner 1.25 · openbare gegevens van iNaturalist · "
     "je gebruikersnaam wordt alleen gebruikt om openbare waarnemingen te vergelijken."
 )

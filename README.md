@@ -1,9 +1,26 @@
-# Biodiversiteit Verkenner 1.24
+# Biodiversiteit Verkenner 1.25
 
 Een zelfstandige Streamlit-app om de verwachte biodiversiteit van nog niet
 bezochte gebieden te verkennen met openbare iNaturalist-waarnemingen.
 
-## Nieuw in 1.24 — achtergrondtaken en hervatten
+## Nieuw in 1.25 — stabiele selectie en verversing
+
+- De gewone bestandskiezer toont het geüploade bestand en de mogelijkheid
+  om het te verwijderen. Met **Gebied opnieuw kiezen** maak je alleen de
+  kiezer leeg, zonder je actieve gebied of je berekeningen te verliezen.
+- Het laden van GeoJSON en het starten van een verkenning vragen geen
+  gedwongen volledige Streamlit-herstart meer. Alleen het resultatenpaneel
+  wordt automatisch bijgewerkt. Zet **Resultaten automatisch bijwerken**
+  desgewenst uit; met **Resultaten bijwerken** haal je dan de berekende
+  resultaten op. De achtergrondberekeningen gaan gewoon door.
+- Ook het zoeken naar een orde of familie gebeurt op de achtergrond.
+- Een korte URL-code verwijst naar het bewaarde gebied en de verkenning;
+  instellingen van het resultatenpaneel worden intern op schijf bewaard.
+  Oude links uit 1.24 blijven bruikbaar zolang de benodigde gegevens
+  aanwezig zijn. Als de serveropslag verloren gaat, moet je het gebied
+  opnieuw kiezen.
+
+## Achtergrondtaken en hervatten (vanaf 1.24)
 
 1. Kies een gebied, maanden, jaren en soortgroep. Klik **Gebied verkennen**.
 2. De status toont de afzonderlijke taken voor gebiedssoorten, je wereldwijde
