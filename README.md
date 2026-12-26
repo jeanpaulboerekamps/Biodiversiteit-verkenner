@@ -1,7 +1,46 @@
-# Biodiversiteit Verkenner 1.21
+# Biodiversiteit Verkenner 1.24
 
 Een zelfstandige Streamlit-app om de verwachte biodiversiteit van nog niet
 bezochte gebieden te verkennen met openbare iNaturalist-waarnemingen.
+
+## Nieuw in 1.24 — achtergrondtaken en hervatten
+
+1. Kies een gebied, maanden, jaren en soortgroep. Klik **Gebied verkennen**.
+2. De status toont de afzonderlijke taken voor gebiedssoorten, je wereldwijde
+   soortenlijst en je eigen waarnemingen binnen het gebied. De kaarten
+   verschijnen zodra het gebied klaar is; persoonlijke aantallen en randen
+   worden aangevuld wanneer de bijbehorende taak klaar is.
+3. Je kunt ondertussen de invoer aanpassen, een andere verkenning starten,
+   filteren of sorteren. Een nieuwe verkenning stopt de vorige niet.
+4. Dezelfde zoekopdracht gebruikt opgeslagen resultaten. Ook gegevens die
+   niet van de gekozen periode afhangen, zoals je persoonlijke soortenlijst,
+   worden tussen verschillende verkenningen hergebruikt waar de filters gelijk
+   zijn. De status toont de laatst opgeslagen datum en tijd.
+5. Als een aanvraag mislukt, klik **Opnieuw proberen** bij de betreffende taak.
+   Geslaagde API-pagina's zijn al opgeslagen; alleen nog ontbrekende pagina's
+   worden opgehaald. Taxonomie en PDF-foto's worden eveneens tussentijds bewaard.
+6. Bewaar de URL van de verkenning als bladwijzer. Bij opnieuw openen of na
+   verlies van de Streamlit-sessie worden gebied, zoekfilters, sortering,
+   minimumaantal, kaartlimiet en opgeslagen taken hersteld. Ontbrekende
+   berekeningen worden automatisch opnieuw gestart met hun checkpoints.
+7. Wil je bewust een nieuwe momentopname van iNaturalist, klik **Actuele
+   gegevens ophalen**. Dat start een nieuwe reeks aanvragen zonder de oude
+   zoekopdracht te verwijderen. Dezelfde instellingen openen daarna die
+   nieuwere momentopname. Andere eerder bewaarde zoekopdrachten blijven hun
+   eigen opgeslagen resultaten gebruiken. Taxonomie en geslaagde PDF-foto's
+   worden nog steeds hergebruikt.
+8. Taxonomisch sorteren vult ontbrekende taxonomie op de achtergrond aan.
+   Terwijl dat loopt zie je de gewone sortering. De PDF wordt op verzoek
+   asynchroon gemaakt en blijft voor exact dezelfde weergave downloadbaar.
+
+**Wat hosting wel en niet toestaat.** Achtergrondtaken draaien zolang het
+serverproces actief is, onafhankelijk van de Streamlit-browserverbinding.
+Als Streamlit Cloud de server echt stopt, kan het proces niet doorrekenen.
+Bij het opnieuw openen van de bewaarde URL worden onvoltooide taken hervat
+vanuit de checkpoints. Dat lukt alleen zolang de serveropslag behouden is.
+Bij een deployment, vervangen container of gewiste tijdelijke schijf kan
+Streamlit Cloud de lokale cache verliezen. Een permanent opslagvolume
+(zie hieronder) is nodig voor garanties over zulke herstarts heen.
 
 ## Mogelijkheden
 
@@ -9,7 +48,7 @@ bezochte gebieden te verkennen met openbare iNaturalist-waarnemingen.
 - Standaard zoeken in de laatste tien kalenderjaren.
 - Vóór de zoekactie filteren op kalendermaanden, waarnemingskwaliteit, grote
   soortgroep en een opgezochte orde of familie.
-- Vlinders en bloemdieren als rechtstreekse hoofdgroepen selecteren.
+- Dagvlinders, nachtvlinders, libellen, zeenaaktslakken en bloemdieren als rechtstreekse hoofdgroepen selecteren.
 - Hoofdgroepen kiezen in hetzelfde raster met ronde keuzes als de maanden;
   daarbij blijft steeds precies één hoofdgroep actief.
 - Ordes en families zoeken met een formulier dat zowel op de zoekknop als via
@@ -82,8 +121,8 @@ bezochte gebieden te verkennen met openbare iNaturalist-waarnemingen.
 ## Installatie
 
 Pak de zip uit en plaats de volledige inhoud in een nieuwe GitHub-repository.
-`app.py`, `pdf_export.py`, `taxonomy.py`, `requirements.txt` en `README.md` horen op het hoogste
-niveau. Maak daarna een nieuwe
+`app.py`, `calculations.py`, `background.py`, `jobs.py`, `pdf_export.py`,
+`taxonomy.py`, `requirements.txt` en `README.md` horen op het hoogste niveau. Maak daarna een nieuwe
 Streamlit Community Cloud-app met `app.py` als startbestand.
 
 Lokaal starten kan vanuit de projectmap met:
@@ -99,34 +138,44 @@ de richtlijn van iNaturalist. De eerste berekening gebruikt de kleinste
 rechthoek om het gekozen gebied en vraagt geen volledige taxonomie of
 persoonlijke soortenlijst op. Daarna haalt het soortenoverzicht je openbare
 persoonlijke aantallen en de eigen waarnemingen binnen de getekende grens op;
-de eerste weergave kan daardoor langer duren. Herhaald bekijken met dezelfde
-instellingen gebruikt bewaarde resultaten.
+de gebiedssoorten worden onmiddellijk na de eerste afgeronde fase getoond.
+Herhaald bekijken met dezelfde instellingen gebruikt bewaarde resultaten.
 Zeer soortenrijke gebieden vragen door de automatische kaartvakverdeling meer
 API-verzoeken dan kleine gebieden, maar worden niet meer stilzwijgend bij
 3.000 of 10.000 soorten afgekapt.
 
-## Taxonomie bewaren
+## Opslag en cache
 
-De app maakt automatisch `.cache/taxonomy.sqlite3` aan naast `app.py`.
-Deze opslag is per taxon en taal, zonder automatische vervaldatum. De eerste
-keer kost het aanvullen van de taxonomie nog tijd; later worden alleen nog
-onbekende taxa opgehaald. Ook na het herstarten van Python blijft de cache
-bruikbaar zolang hetzelfde bestand op schijf aanwezig is. De cache bevat
-alleen openbare taxonomie, geen gebruikersnamen of persoonlijke waarnemingen.
+De app maakt automatisch de volgende SQLite-bestanden aan in de map
+.cache naast app.py:
 
-Bij hosting met een tijdelijke schijf kan de cache bij een nieuwe deployment
-of vervanging van de server verdwijnen. Voor behoud over zulke herstarts heen
-kun je `BIODIVERSITEIT_CACHE_DIR` instellen op een blijvend opslagvolume. Neem
-het bestand anders mee in een back-up en herstel het op dezelfde plek.
+- background-v1.sqlite3: bewaarde zoekinstellingen, geaggregeerde soorten,
+  openbare persoonlijke tellingen, API-pagina-checkpoints en gemaakte PDF's
+  en fotocache.
+- taxonomy.sqlite3: herbruikbare taxonomie per taxon en taal.
 
-Taxonomie kan incidenteel worden herzien. Om bewust alles opnieuw op te halen:
-stop de app, verwijder `.cache/taxonomy.sqlite3` (of hetzelfde bestand in de
-ingestelde cachemap) en start de app opnieuw.
+Beide databases gebruiken dezelfde instelbare map
+BIODIVERSITEIT_CACHE_DIR. Kies op een eigen server een blijvend,
+afgeschermd opslagvolume en maak een back-up als de verkenningen langdurig
+bewaard moeten blijven. De cache bevat openbare iNaturalist-gegevens en
+zoekinstellingen (waaronder gebruikersnamen en gebiedsgrenzen), geen
+wachtwoorden of API-sleutels. De URL is een sleutel tot een bewaarde
+verkenning: deel hem alleen als je die instellingen en resultaten wilt delen.
+
+De cache heeft geen automatische vervaldatum; de app herhaalt geen
+iNaturalist-aanvragen alleen omdat je een tijdje niet actief was. De
+knop **Actuele gegevens ophalen** geeft een bewuste nieuwe momentopname.
+De taxonomie kan incidenteel worden herzien. Om alle opgeslagen gegevens
+bewust te wissen: stop de app en verwijder de betreffende SQLite-bestanden
+(en eventuele -wal en -shm bestanden), of kies een nieuwe cachemap.
+Maak desgewenst eerst een back-up. Upload de privé-cachemap nooit naar
+GitHub; .gitignore sluit deze uit.
 
 ## Controles
 
-De regressiecontroles voor gemengde soortgroepen, hergebruik van de cache en
-het minimumfilter draaien zonder iNaturalist-aanroepen:
+De regressiecontroles voor hervatten na een netwerkfout, taakdeduplicatie,
+filtering, herstel van de Streamlit-sessie, taxonomie en PDF draaien zonder
+iNaturalist-aanroepen:
 
 ```bash
 python -m unittest discover -s tests -v

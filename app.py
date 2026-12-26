@@ -1,72 +1,27 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 import base64
 import html
 import hashlib
-from io import StringIO
 import json
 import logging
-import math
 import re
-import sys
-import threading
-import time
 import zlib
 
 import folium
 import pandas as pd
-import requests
 import streamlit as st
 import streamlit.components.v1 as components
 from folium.plugins import Draw
-from shapely.geometry import Point, shape
+from shapely.geometry import shape
 from streamlit_folium import st_folium
-from pdf_export import create_overview_pdf, species_border
-from taxonomy import (
-    enrich_species_taxonomy, load_leaf_taxonomy, rank_id, rank_names,
-    sort_species_overview,
-)
+from pdf_export import species_border
+from taxonomy import sort_species_overview
+from calculations import MONTHS, SPECIES_GROUPS, search_orders_and_families
+from background import store, stage_key
+from jobs import (make_spec, stage_keys, ensure_run, ensure_taxonomy, ensure_pdf,
+                  dataframe_from_json, mapping_from_json)
 
-
-OBS_API = "https://api.inaturalist.org/v1/observations"
-SPECIES_COUNTS_API = "https://api.inaturalist.org/v1/observations/species_counts"
-TAXA_API = "https://api.inaturalist.org/v1/taxa"
-TAXA_AUTOCOMPLETE_API = "https://api.inaturalist.org/v1/taxa/autocomplete"
-MONTHS = {
-    1: "januari", 2: "februari", 3: "maart", 4: "april",
-    5: "mei", 6: "juni", 7: "juli", 8: "augustus",
-    9: "september", 10: "oktober", 11: "november", 12: "december",
-}
-SPECIES_GROUPS = {
-    "Alle soortgroepen": None,
-    "Vogels": 3,
-    "Zoogdieren": 40151,
-    "Vissen": "47178,47273",  # Actinopterygii en Elasmobranchii
-    "Bloemdieren": 47533,
-    "Reptielen": 26036,
-    "Amfibieën": 20978,
-    "Dagvlinders": 47224,  # Papilionoidea
-    "Nachtvlinders": 47157,  # Lepidoptera zonder Papilionoidea
-    "Libellen": 47792,  # Odonata
-    "Naaktslakken": 47113,  # Nudibranchia (zeenaaktslakken)
-    "Insecten": 47158,
-    "Spinachtigen": 47119,
-    "Weekdieren": 47115,
-    "Planten": 47126,
-    "Schimmels": 47170,
-}
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
-)
 log = logging.getLogger("biodiversiteit-verkenner")
-REQUEST_LOCK = threading.Lock()
-LAST_REQUEST_AT = 0.0
-MIN_REQUEST_INTERVAL = 1.02  # iNaturalist asks clients to remain near 60 requests/minute.
-SPATIAL_RESULT_LIMIT = 9500
-MAX_SPATIAL_DEPTH = 7
 
 
 def checkpoint(message):
@@ -129,21 +84,10 @@ div.stButton > button, div.stDownloadButton > button {
 
 def init_state():
     defaults = {
-        "areas": {},
-        "active_area": None,
-        "show_area_creator": False,
-        "area_species": None,
-        "personal_counts": {},
-        "personal_families": set(),
-        "personal_lineage_ids": set(),
-        "personal_loaded_for": None,
-        "personal_area_species": {},
-        "personal_area_loaded_for": None,
-        "taxon_candidates": [],
-        "selected_species_group": "Alle soortgroepen",
-        "focus_username": True,
-        "explore_meta": {},
-        "last_area_upload": None,
+        "areas": {}, "active_area": None, "show_area_creator": False,
+        "taxon_candidates": [], "selected_species_group": "Alle soortgroepen",
+        "focus_username": True, "last_area_upload": None,
+        "active_run_id": None, "resume_checked": False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -151,14 +95,80 @@ def init_state():
 
 
 def clear_results():
-    st.session_state.area_species = None
-    st.session_state.personal_counts = {}
-    st.session_state.personal_families = set()
-    st.session_state.personal_lineage_ids = set()
-    st.session_state.personal_loaded_for = None
-    st.session_state.personal_area_species = {}
-    st.session_state.personal_area_loaded_for = None
-    st.session_state.explore_meta = {}
+    # Detach the overview, not the background job or its durable checkpoints.
+    st.session_state.active_run_id = None
+    if "verkenning" in st.query_params:
+        del st.query_params["verkenning"]
+
+
+def restore_run():
+    """Restore a saved search and its inputs before rendering any widgets."""
+    if st.session_state.resume_checked:
+        return
+    st.session_state.resume_checked = True
+    run_id = st.query_params.get("verkenning", "")
+    if not run_id:
+        return
+    run = store().get_run(run_id)
+    if not run:
+        st.session_state["missing_saved_run"] = True
+        return
+    spec = run["spec"]
+    st.session_state.active_run_id = run_id
+    st.session_state.areas[spec["area"]] = spec["geometry"]
+    st.session_state.active_area = spec["area"]
+    st.session_state.explorer_username = spec["username"]
+    st.session_state.explorer_years = tuple(spec["years"])
+    st.session_state.explorer_quality = spec["quality_label"]
+    st.session_state.selected_species_group = spec["group_label"]
+    for month in MONTHS:
+        st.session_state[f"month_{month}"] = month in spec["months"]
+    for index, label in enumerate(SPECIES_GROUPS):
+        st.session_state[f"species_group_{index}"] = label == spec["group_label"]
+    if spec["selected_taxon"]:
+        st.session_state.taxon_candidates = [spec["selected_taxon"]]
+        st.session_state.selected_taxon_option = spec["selected_taxon"]
+    st.session_state.species_overview_sort = (
+        "Taxonomie (rijk → soort)" if st.query_params.get("sortering") == "tax" else "Aantal waarnemingen")
+    for param, key, low, default in (
+        ("minimum", "species_overview_minimum", 1, 1),
+        ("kaarten", "limit_mijn_ervaring_per_soort", 10, 50),
+    ):
+        try:
+            st.session_state[key] = max(low, int(st.query_params.get(param, default)))
+        except (ValueError, TypeError):
+            st.session_state[key] = default
+    st.session_state.focus_username = False
+
+
+def remember_view(param, value):
+    if st.query_params.get(param) != str(value):
+        st.query_params[param] = str(value)
+
+
+# Status snapshots are scoped to one full Streamlit run, not shared across sessions.
+watched = {}
+reschedulers = []
+
+
+def observe_task(key):
+    state = store().status(key)
+    watched[key] = state
+    return state
+
+
+def show_task_status(key, label, retry):
+    state, detail = observe_task(key)
+    if state == "done":
+        st.caption(f"✓ {label} · opgeslagen {pd.Timestamp(detail, unit='s', tz='UTC').tz_convert('Europe/Amsterdam'):%d-%m %H:%M}")
+    elif state == "error":
+        st.warning(f"{label} kon niet worden afgerond: {detail}")
+        if st.button("Opnieuw proberen", key=retry):
+            store().clear_error(key)
+            st.rerun()
+    else:
+        st.caption(("⏳ " if state == "running" else "◷ ") + label + (" wordt berekend…" if state == "running" else " staat in de wachtrij…"))
+    return state
 
 
 def select_species_group(selected_label):
@@ -182,7 +192,9 @@ def normalize_geometry_longitudes(geometry):
             and isinstance(value[0], (int, float))
             and isinstance(value[1], (int, float))
         ):
-            longitude = ((float(value[0]) + 180.0) % 360.0) - 180.0
+            longitude = float(value[0])
+            if not -180.0 <= longitude < 180.0:
+                longitude = ((longitude + 180.0) % 360.0) - 180.0
             return [longitude, *value[1:]]
         if isinstance(value, list):
             return [normalize_coordinates(item) for item in value]
@@ -276,530 +288,20 @@ def area_filename(name):
     return f"{safe or 'te_verkennen_gebied'}.geojson"
 
 
-def build_explore_params(year_range, selected_months, quality_value, group_label, selected_taxon):
-    params = {
-        "d1": f"{year_range[0]}-01-01",
-        "d2": f"{year_range[1]}-12-31",
-        "geo": "true",
-        "locale": "en",
-        "order_by": "observed_on",
-        "order": "desc",
-    }
-    if quality_value:
-        params["quality_grade"] = quality_value
-    if selected_taxon:
-        params["taxon_id"] = int(selected_taxon["id"])
-    elif SPECIES_GROUPS[group_label]:
-        params["taxon_id"] = SPECIES_GROUPS[group_label]
-    if not selected_taxon and group_label == "Nachtvlinders":
-        params["without_taxon_id"] = 47224
-    if len(selected_months) < 12:
-        params["month"] = ",".join(str(month) for month in selected_months)
-    return params
-
-
-def request_json(url, params, timeout=(10, 45)):
-    global LAST_REQUEST_AT
-    last_error = None
-    for attempt in range(4):
-        try:
-            with REQUEST_LOCK:
-                wait = MIN_REQUEST_INTERVAL - (time.monotonic() - LAST_REQUEST_AT)
-                if wait > 0:
-                    time.sleep(wait)
-                LAST_REQUEST_AT = time.monotonic()
-            response = requests.get(
-                url,
-                params=params,
-                timeout=timeout,
-                headers={"User-Agent": "Biodiversiteit-Verkenner/1.0"},
-            )
-            if response.status_code == 429 or response.status_code >= 500:
-                time.sleep(0.8 * (2 ** attempt))
-                continue
-            response.raise_for_status()
-            return response.json()
-        except Exception as exc:
-            last_error = exc
-            time.sleep(0.6 * (2 ** attempt))
-    raise RuntimeError(f"iNaturalist kon niet worden bereikt: {last_error}")
-
-
-def compact_photo(photo):
-    if not photo:
-        return ""
-    return str(
-        photo.get("medium_url")
-        or photo.get("url")
-        or photo.get("square_url")
-        or ""
-    ).replace("square", "medium")
-
-
-def compact_taxon(taxon):
-    taxon = taxon or {}
-    ancestor_ids = []
-    for item in taxon.get("ancestor_ids") or []:
-        if isinstance(item, int) or (isinstance(item, str) and item.isdigit()):
-            ancestor_ids.append(int(item))
-    for item in taxon.get("ancestors") or []:
-        tid = item.get("id") if isinstance(item, dict) else item
-        if tid and str(tid).isdigit():
-            ancestor_ids.append(int(tid))
-    if taxon.get("id"):
-        ancestor_ids.append(int(taxon["id"]))
-    return {
-        "id": taxon.get("id"),
-        "rank": taxon.get("rank"),
-        "name": taxon.get("name"),
-        "preferred_common_name": taxon.get("preferred_common_name"),
-        "ancestor_ids": list(dict.fromkeys(ancestor_ids)),
-        "photo": compact_photo(taxon.get("default_photo")),
-    }
-
-
-def compact_observation(observation):
-    photos = observation.get("photos") or []
-    return {
-        "id": observation.get("id"),
-        "observed_on": observation.get("observed_on"),
-        "geojson": observation.get("geojson"),
-        "taxon": compact_taxon(observation.get("taxon")),
-        "photo": compact_photo(photos[0]) if photos else "",
-    }
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def search_orders_and_families(query):
-    query = (query or "").strip()
-    if len(query) < 2:
-        return []
-    results_by_id = {}
-    for locale in ("en", "nl"):
-        payload = request_json(TAXA_AUTOCOMPLETE_API, {
-            "q": query,
-            "per_page": 30,
-            "locale": locale,
-        })
-        for taxon in payload.get("results", []):
-            if taxon.get("rank") not in {"order", "family"} or not taxon.get("id"):
-                continue
-            taxon_id = int(taxon["id"])
-            if taxon_id in results_by_id:
-                continue
-            scientific = taxon.get("name") or ""
-            common = (taxon.get("preferred_common_name") or "") if locale == "en" else ""
-            title = f"{common} ({scientific})" if common and common != scientific else scientific
-            results_by_id[taxon_id] = {
-                "id": taxon_id,
-                "rank": taxon.get("rank"),
-                "label": title,
-            }
-    return sorted(
-        results_by_id.values(),
-        key=lambda item: (0 if item["rank"] == "order" else 1, item["label"].lower()),
-    )
-
-
-def split_bbox(bbox):
-    south, west, north, east = bbox
-    mid_lat = (south + north) / 2
-    mid_lng = (west + east) / 2
-    upper_south = math.nextafter(mid_lat, north)
-    right_west = math.nextafter(mid_lng, east)
-    return [
-        (south, west, mid_lat, mid_lng),
-        (south, right_west, mid_lat, east),
-        (upper_south, west, north, mid_lng),
-        (upper_south, right_west, north, east),
-    ]
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_observation_tile(base_params_tuple, bbox, depth=0):
-    """Fetch one bbox, recursively splitting before iNaturalist's 10k ceiling."""
-    base = dict(base_params_tuple)
-    south, west, north, east = bbox
-    params = dict(base)
-    params.update({
-        "swlat": south, "swlng": west, "nelat": north, "nelng": east,
-        "page": 1, "per_page": 200,
-    })
-    first = request_json(OBS_API, params)
-    total = int(first.get("total_results", 0) or 0)
-
-    if total > 9500 and depth < 5:
-        rows, api_total, truncated = [], 0, False
-        for child in split_bbox(bbox):
-            child_rows, child_total, child_truncated = fetch_observation_tile(
-                base_params_tuple, child, depth + 1
-            )
-            rows.extend(child_rows)
-            api_total += child_total
-            truncated = truncated or child_truncated
-        return rows, api_total, truncated
-
-    page_count = min(50, max(1, math.ceil(min(total, 10000) / 200)))
-    pages = {1: first.get("results", [])}
-
-    def fetch_page(page):
-        page_params = dict(params)
-        page_params["page"] = page
-        return page, request_json(OBS_API, page_params).get("results", [])
-
-    if page_count > 1:
-        with ThreadPoolExecutor(max_workers=min(4, page_count - 1)) as executor:
-            futures = [executor.submit(fetch_page, page) for page in range(2, page_count + 1)]
-            for future in as_completed(futures):
-                page, results = future.result()
-                pages[page] = results
-
-    rows = [
-        compact_observation(item)
-        for page in range(1, page_count + 1)
-        for item in pages.get(page, [])
-    ]
-    return rows, total, total > 10000
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_area_species_count_tile(base_params_tuple, bbox, depth=0):
-    """Fetch one species-count tile, splitting it before the API's 10k ceiling."""
-    base = dict(base_params_tuple)
-    south, west, north, east = bbox
-
-    def fetch_page(page):
-        params = dict(base)
-        params.update({
-            "swlat": south, "swlng": west, "nelat": north, "nelng": east,
-            "page": page, "per_page": 500,
-        })
-        return request_json(SPECIES_COUNTS_API, params)
-
-    first = fetch_page(1)
-    total = int(first.get("total_results", 0) or 0)
-
-    if total > SPATIAL_RESULT_LIMIT and depth < MAX_SPATIAL_DEPTH:
-        child_results = [
-            fetch_area_species_count_tile(base_params_tuple, child, depth + 1)
-            for child in split_bbox(bbox)
-        ]
-        rows = [row for child_rows, _, _ in child_results for row in child_rows]
-        return rows, sum(item[1] for item in child_results), any(item[2] for item in child_results)
-
-    page_count = min(20, max(1, math.ceil(min(total, 10000) / 500)))
-    pages = {1: first.get("results", [])}
-    if page_count > 1:
-        with ThreadPoolExecutor(max_workers=min(6, page_count - 1)) as executor:
-            futures = {executor.submit(fetch_page, page): page for page in range(2, page_count + 1)}
-            for future in as_completed(futures):
-                pages[futures[future]] = future.result().get("results", [])
-    raw_rows = [item for page in range(1, page_count + 1) for item in pages.get(page, [])]
-    rows = [{
-            "count": int(item.get("count") or 0),
-            "taxon": compact_taxon(item.get("taxon")),
-        } for item in raw_rows]
-    return rows, total, total > 10000
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_area_species_counts(base_params_tuple, bbox):
-    """Fetch all species counts and merge spatial tiles by taxon ID."""
-    rows, _, truncated = fetch_area_species_count_tile(base_params_tuple, bbox, 0)
-    merged = {}
-    unidentified = []
-    for row in rows:
-        taxon = row.get("taxon") or {}
-        taxon_id = taxon.get("id")
-        if not taxon_id:
-            unidentified.append(row)
-            continue
-        taxon_id = int(taxon_id)
-        if taxon_id not in merged:
-            merged[taxon_id] = {"count": 0, "taxon": taxon}
-        merged[taxon_id]["count"] += int(row.get("count") or 0)
-
-    combined = sorted(
-        [*merged.values(), *unidentified],
-        key=lambda row: int(row.get("count") or 0),
-        reverse=True,
-    )
-    return combined, len(combined), truncated
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_taxa_by_ids(ids_tuple, locale="en"):
-    ids = sorted({int(x) for x in ids_tuple if x})
-    batches = [ids[i:i + 30] for i in range(0, len(ids), 30)]
-
-    def fetch_batch(batch):
-        payload = request_json(
-            f"{TAXA_API}/" + ",".join(str(x) for x in batch),
-            {"per_page": len(batch), "locale": locale},
-        )
-        out = {}
-        for taxon in payload.get("results", []):
-            if not taxon.get("id"):
-                continue
-            out[int(taxon["id"])] = {
-                "id": int(taxon["id"]),
-                "rank": taxon.get("rank"),
-                "name": taxon.get("name"),
-                "preferred_common_name": taxon.get("preferred_common_name"),
-                "photo": compact_photo(taxon.get("default_photo")),
-            }
-        return out
-
-    result = {}
-    if batches:
-        with ThreadPoolExecutor(max_workers=min(6, len(batches))) as executor:
-            for future in as_completed([executor.submit(fetch_batch, batch) for batch in batches]):
-                result.update(future.result())
-    return result
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_leaf_taxonomy(ids_tuple, locale="en"):
-    """Reuse taxonomy on disk, including across areas and Streamlit sessions."""
-
-    def fetch_batch(batch, batch_locale):
-        payload = request_json(
-            f"{TAXA_API}/" + ",".join(str(x) for x in batch),
-            {"per_page": len(batch), "locale": batch_locale},
-        )
-        return [
-            {
-                **compact_taxon(taxon),
-                "ancestors": [compact_taxon(ancestor) for ancestor in taxon.get("ancestors") or []],
-            }
-            for taxon in payload.get("results", []) if taxon.get("id")
-        ]
-
-    return load_leaf_taxonomy(ids_tuple, fetch_batch, locale)
-
-
-def build_area_species(observations, geometry):
-    polygon = shape(geometry)
-    inside = {}
-    ancestor_ids = set()
-
-    for observation in observations:
-        geo = observation.get("geojson") or {}
-        coordinates = geo.get("coordinates") or []
-        if len(coordinates) < 2 or not polygon.covers(Point(coordinates[0], coordinates[1])):
-            continue
-        oid = observation.get("id")
-        if oid is not None:
-            inside[int(oid)] = observation
-        ancestor_ids.update(observation.get("taxon", {}).get("ancestor_ids") or [])
-
-    lookup = fetch_taxa_by_ids(tuple(sorted(ancestor_ids)))
-    grouped = {}
-    for observation in inside.values():
-        taxon = observation.get("taxon") or {}
-        species_id = rank_id(taxon, lookup, "species")
-        if not species_id:
-            continue
-        species = lookup.get(species_id, {})
-        family_id = rank_id(taxon, lookup, "family")
-        order_id = rank_id(taxon, lookup, "order")
-        family_nl, family_scientific = rank_names(family_id, lookup)
-        order_nl, order_scientific = rank_names(order_id, lookup)
-        row = grouped.setdefault(species_id, {
-            "species_id": species_id,
-            "Engelse naam": species.get("preferred_common_name") or species.get("name") or taxon.get("preferred_common_name") or taxon.get("name"),
-            "Wetenschappelijke naam": species.get("name") or taxon.get("name"),
-            "Waarnemingen in gebied": 0,
-            "Familie": family_nl or family_scientific or "Onbekend",
-            "Familie wetenschappelijk": family_scientific or "Onbekend",
-            "family_id": family_id,
-            "Orde": order_nl or order_scientific or "Onbekend",
-            "Orde wetenschappelijk": order_scientific or "Onbekend",
-            "order_id": order_id,
-            "Foto": species.get("photo") or taxon.get("photo") or observation.get("photo") or "",
-            "iNaturalist": f"https://www.inaturalist.org/taxa/{species_id}",
-        })
-        row["Waarnemingen in gebied"] += 1
-        if not row["Foto"]:
-            row["Foto"] = observation.get("photo") or ""
-
-    columns = [
-        "species_id", "Engelse naam", "Wetenschappelijke naam",
-        "Waarnemingen in gebied", "Familie", "Familie wetenschappelijk", "family_id",
-        "Orde", "Orde wetenschappelijk", "order_id", "Foto", "iNaturalist",
-    ]
-    if not grouped:
-        return pd.DataFrame(columns=columns), len(inside)
-    frame = pd.DataFrame(grouped.values())
-    return frame.sort_values(
-        ["Waarnemingen in gebied", "Engelse naam"], ascending=[False, True]
-    ).reset_index(drop=True), len(inside)
-
-
-def build_fast_area_species(count_rows, group_label=""):
-    """Build cards without extra API calls; skip leaves not resolved to species."""
-    grouped = {}
-    for item in count_rows:
-        taxon = item.get("taxon") or {}
-        rank = taxon.get("rank")
-        ancestor_ids = taxon.get("ancestor_ids") or []
-        if rank == "species" and taxon.get("id"):
-            species_id = int(taxon["id"])
-        elif rank in {"subspecies", "variety", "form"} and len(ancestor_ids) >= 2:
-            species_id = int(ancestor_ids[-2])
-        else:
-            species_id = None
-        if not species_id:
-            continue
-        row = grouped.setdefault(species_id, {
-            "species_id": species_id,
-            "Engelse naam": taxon.get("preferred_common_name") or taxon.get("name"),
-            "Wetenschappelijke naam": taxon.get("name"),
-            "Waarnemingen in gebied": 0,
-            "Familie": "",
-            "Familie wetenschappelijk": "",
-            "family_id": None,
-            "Orde": group_label,
-            "Orde wetenschappelijk": group_label,
-            "order_id": None,
-            "Foto": taxon.get("photo") or "",
-            "iNaturalist": f"https://www.inaturalist.org/taxa/{species_id}",
-        })
-        row["Waarnemingen in gebied"] += int(item.get("count") or 0)
-    columns = [
-        "species_id", "Engelse naam", "Wetenschappelijke naam",
-        "Waarnemingen in gebied", "Familie", "Familie wetenschappelijk", "family_id",
-        "Orde", "Orde wetenschappelijk", "order_id", "Foto", "iNaturalist",
-    ]
-    if not grouped:
-        return pd.DataFrame(columns=columns), 0
-    frame = pd.DataFrame(grouped.values())
-    total_observations = int(frame["Waarnemingen in gebied"].sum())
-    return frame.sort_values(
-        ["Waarnemingen in gebied", "Engelse naam"], ascending=[False, True]
-    ).reset_index(drop=True), total_observations
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def enrich_area_taxonomy(frame_json):
-    """Resolve the hierarchy only for species that pass the overview filter."""
-    frame = pd.read_json(StringIO(frame_json), orient="split")
-    lookup = fetch_leaf_taxonomy(tuple(sorted(int(x) for x in frame["species_id"].tolist())))
-    return enrich_species_taxonomy(frame, lookup)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_personal_lifelist(username, iconic_taxa="", taxon_id=None, exclude_taxon_id=None):
-    username = (username or "").strip()
-    if not username:
-        return {}, set(), 0
-
-    def fetch_page(page):
-        params = {
-            "user_id": username,
-            "per_page": 500,
-            "page": page,
-            "locale": "en",
-        }
-        if iconic_taxa:
-            params["iconic_taxa"] = iconic_taxa
-        if taxon_id:
-            params["taxon_id"] = taxon_id
-        return request_json(SPECIES_COUNTS_API, params)
-
-    first = fetch_page(1)
-    total = int(first.get("total_results", 0) or 0)
-    page_count = max(1, math.ceil(total / 500))
-    pages = {1: first.get("results", [])}
-    if page_count > 1:
-        with ThreadPoolExecutor(max_workers=min(8, page_count - 1)) as executor:
-            futures = {executor.submit(fetch_page, page): page for page in range(2, page_count + 1)}
-            for future in as_completed(futures):
-                pages[futures[future]] = future.result().get("results", [])
-    rows = [item for page in range(1, page_count + 1) for item in pages.get(page, [])]
-
-    compact = [(compact_taxon(item.get("taxon")), int(item.get("count") or 0)) for item in rows]
-    # Exact species need no extra taxonomy request. Only lower-rank leaf taxa
-    # (subspecies, varieties, etc.) need their ancestry resolved back to species.
-    lower_rank_leaf_ids = {
-        int(taxon["id"])
-        for taxon, _ in compact
-        if taxon.get("rank") != "species" and taxon.get("id")
-    }
-    lookup = fetch_leaf_taxonomy(tuple(sorted(lower_rank_leaf_ids)))
-    counts = {}
-    lineage_ids = set()
-    for taxon, count in compact:
-        species_id = (
-            int(taxon["id"])
-            if taxon.get("rank") == "species" and taxon.get("id")
-            else rank_id(taxon, lookup, "species")
-        )
-        if not species_id:
-            continue
-        counts[species_id] = counts.get(species_id, 0) + count
-        # Only a record that can be traced to an actual species proves that
-        # the observer has seen a species from its family. A family-only or
-        # genus-only identification must not make the whole family "known".
-        lineage_ids.update(int(tid) for tid in (taxon.get("ancestor_ids") or []))
-    return counts, lineage_ids, len(rows)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_personal_area_species(username, geometry_json, taxon_id=None, exclude_taxon_id=None):
-    """Own observation counts per species inside the drawn polygon, across all years."""
-    polygon = shape(json.loads(geometry_json))
-    west, south, east, north = polygon.bounds
-    params = {"user_id": username, "geo": "true", "locale": "en"}
-    if taxon_id:
-        params["taxon_id"] = taxon_id
-    if exclude_taxon_id:
-        params["without_taxon_id"] = exclude_taxon_id
-    observations, _, truncated = fetch_observation_tile(
-        tuple(sorted(params.items())), (south, west, north, east)
-    )
-    if truncated:
-        raise RuntimeError(
-            "Er zijn te veel eigen waarnemingen in dit gebied om de fotoranden "
-            "betrouwbaar te bepalen. Probeer een kleiner gebied."
-        )
-    inside = {}
-    for observation in observations:
-        coords = (observation.get("geojson") or {}).get("coordinates") or []
-        if len(coords) < 2 or not polygon.covers(Point(coords[0], coords[1])):
-            continue
-        if observation.get("id") is not None:
-            inside[observation["id"]] = observation
-    lower_ranks = {
-        int(taxon["id"])
-        for observation in inside.values()
-        if (taxon := observation.get("taxon") or {}).get("id")
-        and taxon.get("rank") != "species"
-    }
-    lookup = fetch_leaf_taxonomy(tuple(sorted(lower_ranks))) if lower_ranks else {}
-    species_counts = {}
-    for observation in inside.values():
-        taxon = observation.get("taxon") or {}
-        species_id = (
-            int(taxon["id"])
-            if taxon.get("rank") == "species" and taxon.get("id")
-            else rank_id(taxon, lookup, "species")
-        )
-        if species_id:
-            species_counts[species_id] = species_counts.get(species_id, 0) + 1
-    return species_counts
-
-
 def show_species_grid(frame, include_personal=False, highlight_unseen=False,
                       seen_here=None, key="species", pdf_meta=None,
                       pdf_sort="Aantal waarnemingen", pdf_minimum=1,
-                      pdf_username="", personal_ready=False, grouped=False):
+                      pdf_username="", personal_ready=False, grouped=False, pdf_available=True):
     # Reserve the top position while reading the slider before building exports.
     export_controls = st.container()
     maximum = len(frame)
-    shown = maximum if maximum <= 10 else st.slider(
-        "Aantal soorten tonen", 10, maximum, min(50, maximum), key=f"limit_{key}",
-    )
+    limit_key = f"limit_{key}"
+    if maximum > 10:
+        st.session_state[limit_key] = min(maximum, max(10, st.session_state.get(limit_key, 50)))
+        shown = st.slider("Aantal soorten tonen", 10, maximum, key=limit_key)
+        remember_view("kaarten", shown)
+    else:
+        shown = maximum
     visible = frame.head(shown)
     columns = ["Engelse naam", "Wetenschappelijke naam", "Waarnemingen in gebied"]
     if include_personal:
@@ -815,47 +317,52 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
                 frame[columns].to_csv(index=False).encode("utf-8-sig"),
                 file_name=f"{key}.csv", mime="text/csv", key=f"csv_{key}",
             )
-        if pdf_meta is not None:
+        if pdf_meta is not None and not pdf_available:
+            with pdf_col:
+                st.caption("PDF beschikbaar zodra de gekozen vergelijking en sortering klaar zijn.")
+        if pdf_meta is not None and pdf_available:
             safe_area = re.sub(r"[^a-zA-Z0-9_-]+", "-", pdf_meta.get("area") or "gebied").strip("-") or "gebied"
             fingerprint = hashlib.sha256((visible.to_json(orient="split") + json.dumps(
                 [pdf_meta, pdf_sort, pdf_minimum, pdf_username, personal_ready,
                  include_personal, highlight_unseen, seen_here or {}], sort_keys=True,
             )).encode()).hexdigest()
-            cache_key = f"pdf_ready_{key}"
-            cached = st.session_state.get(cache_key)
-            if cached and cached[0] != fingerprint:
-                st.session_state.pop(cache_key, None)
-                cached = None
+            pdf_key = stage_key("shared", "pdf", fingerprint)
+            visible_json = visible.to_json(orient="split")
+            kwargs = dict(
+                sort_by=pdf_sort, minimum=pdf_minimum,
+                username=pdf_username, personal_ready=personal_ready,
+                seen_here=seen_here, include_personal=include_personal,
+                highlight_unseen=highlight_unseen,
+                summary={
+                    "species": len(frame),
+                    "observations": int(frame["Waarnemingen in gebied"].sum()),
+                    "unseen": int((frame["Mijn waarnemingen wereldwijd"] == 0).sum()) if include_personal else 0,
+                },
+            )
+            requested = st.query_params.get("pdf") == pdf_key
             with pdf_col:
-                if not cached and st.button("📄 Fotokaarten als PDF maken", key=f"prepare_pdf_{key}"):
-                    try:
-                        with st.spinner(f"PDF met {shown} fotokaarten maken…"):
-                            data, failed = create_overview_pdf(
-                                visible, pdf_meta, sort_by=pdf_sort, minimum=pdf_minimum,
-                                username=pdf_username, personal_ready=personal_ready,
-                                seen_here=seen_here, include_personal=include_personal,
-                                highlight_unseen=highlight_unseen,
-                                summary={
-                                    'species': len(frame),
-                                    'observations': int(frame['Waarnemingen in gebied'].sum()),
-                                    'unseen': int((frame['Mijn waarnemingen wereldwijd'] == 0).sum()) if include_personal else 0,
-                                },
-                            )
-                        cached = (fingerprint, data, failed)
-                        st.session_state[cache_key] = cached
-                    except Exception:
-                        log.exception("PDF-export mislukt")
-                        st.error("De PDF kon niet worden gemaakt. Probeer het opnieuw.")
-                if cached:
+                state, _ = store().status(pdf_key)
+                if state == "done":
+                    cached = store().get(pdf_key)
                     st.download_button(
-                        "⬇️ Fotokaarten als PDF downloaden", cached[1],
+                        "⬇️ Fotokaarten als PDF downloaden", base64.b64decode(cached["pdf"]),
                         file_name=f"biodiversiteit-{safe_area}.pdf", mime="application/pdf",
                         key=f"pdf_{key}",
                     )
-                    if cached[2]:
-                        st.warning(f"{cached[2]} foto(s) konden niet worden geladen.")
+                    if cached["failed"]:
+                        st.warning(f"{cached['failed']} foto(s) konden niet worden geladen.")
                         if st.button("Foto’s opnieuw proberen", key=f"retry_pdf_{key}"):
-                            st.session_state.pop(cache_key, None)
+                            store().invalidate(pdf_key)
+                            remember_view("pdf", pdf_key)
+                            st.rerun()
+                else:
+                    if not requested and st.button("📄 Fotokaarten als PDF maken", key=f"prepare_pdf_{key}"):
+                        remember_view("pdf", pdf_key)
+                        requested = True
+                    if requested:
+                        ensure_pdf(pdf_key, visible_json, pdf_meta, kwargs, "shared")
+                        reschedulers.append(lambda: ensure_pdf(pdf_key, visible_json, pdf_meta, kwargs, "shared"))
+                        if show_task_status(pdf_key, f"PDF met {shown} fotokaarten", f"retry_pdf_error_{key}") == "done":
                             st.rerun()
         st.caption(f"PDF: de {shown} zichtbare fotokaarten, met dezelfde volgorde en gekleurde randen. CSV: alle {maximum} gefilterde soorten.")
     if frame.empty:
@@ -919,8 +426,9 @@ def show_species_grid(frame, include_personal=False, highlight_unseen=False,
 
 init_state()
 restore_remembered_area()
+restore_run()
 
-st.markdown('<span class="release-badge">Versie 1.23 · tribus en subtribus</span>', unsafe_allow_html=True)
+st.markdown('<span class="release-badge">Versie 1.24 · hervatbare achtergrondtaken</span>', unsafe_allow_html=True)
 st.title("🧭 Biodiversiteit Verkenner")
 st.markdown(
     '<div class="intro"><b>Ontdek natuurgebieden waar je nog niet bent geweest.</b><br>'
@@ -1051,16 +559,17 @@ st.divider()
 st.subheader("Zoekperiode en persoonlijke vergelijking")
 current_year = date.today().year
 username_col, years_col = st.columns([1, 1])
+if "explorer_username" not in st.session_state:
+    st.session_state.explorer_username = "jeanpaulboerekamps"
 with username_col:
     username = st.text_input(
         "Openbare iNaturalist-gebruikersnaam",
-        value="jeanpaulboerekamps",
+        key="explorer_username",
         help="Nodig voor soorten die je nog nooit hebt gezien en nieuwe families. Geen wachtwoord nodig.",
     ).strip()
 with years_col:
-    year_range = st.slider(
-        "Jaren", 2008, current_year, (max(2008, current_year - 9), current_year)
-    )
+    year_range = st.slider("Jaren", 2008, current_year,
+                           (max(2008, current_year - 9), current_year), key="explorer_years")
 focus_username_once()
 
 st.markdown("**Maanden van het jaar**")
@@ -1068,13 +577,14 @@ month_columns = st.columns(4)
 selected_months = []
 for month, label in MONTHS.items():
     with month_columns[(month - 1) % 4]:
-        if st.checkbox(label.capitalize(), value=False, key=f"month_{month}"):
+        if st.checkbox(label.capitalize(), key=f"month_{month}"):
             selected_months.append(month)
 if not selected_months:
     st.caption("Kies minimaal één maand om het gebied te kunnen verkennen.")
 quality_label = st.selectbox(
     "Kwaliteit van de waarnemingen",
     ["Research Grade en Needs ID", "Alle kwaliteitsniveaus", "Alleen Research Grade"],
+    key="explorer_quality",
 )
 quality_value = {
     "Research Grade en Needs ID": "research,needs_id",
@@ -1139,57 +649,69 @@ if st.session_state.taxon_candidates:
 
 active_area = st.session_state.active_area
 can_explore = bool(active_area and active_area in st.session_state.areas and selected_months)
-if st.button("🔎 Gebied verkennen", type="primary", disabled=not can_explore):
+current_spec = None
+if can_explore:
     geometry = normalize_geometry_longitudes(st.session_state.areas[active_area])
-    st.session_state.areas[active_area] = geometry
-    bounds = shape(geometry).bounds
-    west, south, east, north = bounds
-    base_params = build_explore_params(
-        year_range, selected_months, quality_value, group_label, selected_taxon
-    )
+    try:
+        if shape(geometry).is_empty or not shape(geometry).is_valid:
+            raise ValueError("Het gebied heeft geen geldige grens.")
+        current_spec = make_spec(active_area, geometry, username, year_range, selected_months,
+                                 quality_label, quality_value, group_label, selected_taxon)
+    except Exception as exc:
+        st.error(f"Gebied ongeldig: {exc}")
+run = store().get_run(st.session_state.active_run_id) if st.session_state.active_run_id else None
+same_search = bool(run and current_spec == run["spec"])
+busy = bool(same_search and any(store().status(k)[0] in ("waiting", "running")
+                                for k in stage_keys(run).values())
+            and store().status(stage_keys(run)["area"])[0] != "error")
+go_col, refresh_col = st.columns(2)
+with go_col:
+    start = st.button("🔎 Gebied verkennen", type="primary", disabled=current_spec is None)
+with refresh_col:
+    refresh = st.button("↻ Actuele gegevens ophalen", disabled=current_spec is None or busy,
+                        help="Start een nieuwe berekening met actuele iNaturalist-gegevens. Eerdere resultaten blijven bewaard.")
+if start or refresh:
+    run = store().find_or_create_run(current_spec, refresh=refresh)
+    st.session_state.active_run_id = run["id"]
+    remember_area(current_spec["area"], current_spec["geometry"])
+    remember_view("verkenning", run["id"])
+    st.session_state.pop("missing_saved_run", None)
+    ensure_run(run)
+    st.rerun()
 
-    api_total, truncated = 0, False
-    with st.status("Gebiedssoorten verzamelen…", expanded=True) as status:
-        st.write("Geaggregeerde soorten en aantallen ophalen…")
-        count_rows, api_total, truncated = fetch_area_species_counts(
-            tuple(sorted(base_params.items())), (south, west, north, east)
-        )
-        st.write(f"Fotokaarten van {len(count_rows):,} gevonden taxa maken…")
-        context_label = selected_taxon["label"] if selected_taxon else group_label if group_label != "Alle soortgroepen" else ""
-        area_frame, observation_total = build_fast_area_species(count_rows, context_label)
+if st.session_state.get("missing_saved_run"):
+    st.warning("De vorige verkenning is niet meer op de server opgeslagen. Kies de zoekinstellingen en klik opnieuw op Gebied verkennen.")
 
-        st.session_state.area_species = area_frame
-        st.session_state.personal_counts = {}
-        st.session_state.personal_families = set()
-        st.session_state.personal_lineage_ids = set()
-        st.session_state.personal_loaded_for = None
-        st.session_state.personal_area_species = {}
-        st.session_state.personal_area_loaded_for = None
-        st.session_state.explore_meta = {
-            "area": active_area,
-            "username": username,
-            "years": year_range,
-            "months": selected_months,
-            "quality_label": quality_label,
-            "api_total": api_total,
-            "observation_total": observation_total,
-            "truncated": truncated,
-            "personal_species": 0,
-            "group_label": group_label,
-            "selected_taxon": selected_taxon,
-            "iconic_taxa": "",
-            "exclude_taxon_id": 47224 if group_label == "Nachtvlinders" and not selected_taxon else None,
-            "taxon_id": (
-                int(selected_taxon["id"])
-                if selected_taxon
-                else SPECIES_GROUPS[group_label]
-            ),
-        }
-        status.update(label="Verkenning gereed", state="complete")
+frame = None
+if run:
+    ensure_run(run)
+    spec = run["spec"]
+    keys = stage_keys(run)
+    with st.container(border=True):
+        st.markdown(f"**Verkenning: {spec['area']} · {spec['context'] or 'Alle soortgroepen'}**")
+        month_text = ", ".join(MONTHS[m] for m in spec["months"])
+        st.caption(f"{spec['years'][0]}–{spec['years'][1]} · {month_text} · {spec['quality_label']}"
+                   + (f" · {spec['username']}" if spec["username"] else ""))
+        st.caption("Berekeningen lopen op de server door terwijl je verder werkt. Bewaar deze pagina-URL om later op exact dezelfde verkenning terug te komen.")
+        if not same_search:
+            st.info("De invoer is gewijzigd. Onderstaande resultaten horen nog bij de bewaarde zoekopdracht. Klik op Gebied verkennen om de nieuwe selectie te starten.")
+        area_state = show_task_status(keys["area"], "Soorten en aantallen in het gebied", "retry_area")
+        if area_state == "done":
+            if "world" in keys:
+                show_task_status(keys["world"], "Persoonlijke soortenlijst wereldwijd", "retry_world")
+                show_task_status(keys["local"], "Eigen vondsten binnen de gebiedsgrens", "retry_local")
+        elif area_state != "error":
+            st.caption("De persoonlijke vergelijking start automatisch na de gebiedsberekening.")
+    if area_state == "done":
+        data = store().get(keys["area"])
+        frame = dataframe_from_json(data["frame"])
+        meta = {k: spec[k] for k in ("area", "username", "years", "months", "quality_label", "group_label", "selected_taxon")}
+        meta.update({k: data[k] for k in ("api_total", "observation_total", "truncated")})
+        meta["taxon_id"] = spec["params"].get("taxon_id")
+        meta["exclude_taxon_id"] = spec["params"].get("without_taxon_id")
+        result_username = spec["username"]
 
-frame = st.session_state.area_species
 if frame is not None:
-    meta = st.session_state.explore_meta
     st.divider()
     filtered = frame.copy()
     if meta.get("truncated"):
@@ -1230,68 +752,52 @@ if frame is not None:
     ].copy()
     st.caption(f"{len(filtered):,} van {len(frame):,} soorten voldoen aan het minimumaantal.")
 
-    personal_ready = False
-    if username:
-        personal_filter_key = (username, meta.get("iconic_taxa") or "", meta.get("taxon_id"), meta.get("exclude_taxon_id"))
-        if st.session_state.personal_loaded_for != personal_filter_key:
-            with st.status("Persoonlijke vergelijking laden…", expanded=True) as personal_status:
-                filter_text = chosen_group if chosen_group and chosen_group != "Alle soortgroepen" else "alle soortgroepen"
-                st.write(f"Jouw openbare iNaturalist-soortenlijst voor {filter_text} ophalen…")
-                counts, lineage_ids, personal_species = fetch_personal_lifelist(
-                    username,
-                    meta.get("iconic_taxa") or "",
-                    meta.get("taxon_id"),
-                    meta.get("exclude_taxon_id"),
-                )
-                st.session_state.personal_counts = counts
-                st.session_state.personal_lineage_ids = lineage_ids
-                st.session_state.personal_loaded_for = personal_filter_key
-                st.session_state.explore_meta["personal_species"] = personal_species
-                personal_status.update(label="Persoonlijke vergelijking gereed", state="complete")
-        personal_ready = st.session_state.personal_loaded_for == personal_filter_key
-
-    personal_counts = st.session_state.personal_counts if personal_ready else {}
+    # Personal comparison is attached only when its matching stage is complete.
+    # Until then neither red borders nor a misleading zero total are shown.
+    personal_ready = "world" in keys and store().status(keys["world"])[0] == "done"
+    personal_counts = mapping_from_json(store().get(keys["world"])["counts"]) if personal_ready else {}
     filtered["Mijn waarnemingen wereldwijd"] = (
         filtered["species_id"].map(personal_counts).fillna(0).astype(int)
     )
     unseen = filtered[~filtered["species_id"].isin(personal_counts)].copy()
-
-    seen_here = {}
-    if username and personal_ready:
-        geometry = normalize_geometry_longitudes(st.session_state.areas[meta["area"]])
-        geometry_json = json.dumps(geometry, sort_keys=True, separators=(",", ":"))
-        area_key = (username, geometry_json, meta.get("taxon_id"), meta.get("exclude_taxon_id"))
-        if st.session_state.personal_area_loaded_for != area_key:
-            with st.status("Eigen vondsten binnen de getekende grens controleren…") as area_status:
-                try:
-                    st.session_state.personal_area_species = fetch_personal_area_species(
-                        username, geometry_json, meta.get("taxon_id"), meta.get("exclude_taxon_id")
-                    )
-                    st.session_state.personal_area_loaded_for = area_key
-                    area_status.update(label="Eigen vondsten in gebied gecontroleerd", state="complete")
-                except Exception as exc:
-                    area_status.update(label="Controle van eigen vondsten niet gelukt", state="error")
-                    st.warning(f"Gekleurde fotoranden kunnen niet worden getoond: {exc}")
-        if st.session_state.personal_area_loaded_for == area_key:
-            seen_here = st.session_state.personal_area_species
+    local_ready = "local" in keys and store().status(keys["local"])[0] == "done"
+    seen_here = mapping_from_json(store().get(keys["local"])) if personal_ready and local_ready else {}
 
     metric_a, metric_b, metric_c = st.columns(3)
     metric_a.metric("Soorten in gebied", len(filtered))
     metric_b.metric("Waarnemingen", int(filtered["Waarnemingen in gebied"].sum()))
     metric_c.metric("Nog nooit gezien", len(unseen) if personal_ready else "—")
-    if not username:
-        st.info("Vul bovenaan je iNaturalist-gebruikersnaam in.")
+    if not result_username:
+        st.info("Vul bovenaan je iNaturalist-gebruikersnaam in en start de verkenning.")
+    elif not personal_ready:
+        st.caption("Persoonlijke aantallen en rode randen verschijnen zodra de wereldwijde soortenlijst klaar is.")
     else:
+        if not local_ready:
+            st.caption("Blauwe en groene randen volgen na de gebiedscontrole.")
         st.caption(
             "Een rode kaartrand betekent dat je de soort nog nooit hebt waargenomen. "
             "Een blauwe kaartrand betekent dat je de soort uitsluitend binnen "
             "de getekende grens hebt waargenomen. Groen betekent dat je haar binnen "
             "én buiten het gebied hebt gezien, ongeacht jaar of maand."
         )
+    remember_view("sortering", "tax" if sort_by != "Aantal waarnemingen" else "aantal")
+    remember_view("minimum", minimum_observations)
+    effective_sort = "Aantal waarnemingen"
+    taxonomy_pending = False
     if sort_by != "Aantal waarnemingen" and not filtered.empty:
-        with st.spinner("Bewaarde taxonomie laden en ontbrekende soorten aanvullen…"):
-            filtered = enrich_area_taxonomy(filtered.to_json(orient="split"))
-    filtered = sort_species_overview(filtered, sort_by)
+        # Keep taxonomic enrichment independent of personal counts and local borders.
+        taxonomy_json = filtered.drop(columns=["Mijn waarnemingen wereldwijd"]).to_json(orient="split")
+        tax_key = ensure_taxonomy(run, taxonomy_json)
+        reschedulers.append(lambda: ensure_taxonomy(run, taxonomy_json))
+        tax_state = show_task_status(tax_key, "Taxonomie voor de gefilterde soorten", "retry_taxonomy")
+        if tax_state == "done":
+            filtered = dataframe_from_json(store().get(tax_key))
+            filtered["Mijn waarnemingen wereldwijd"] = filtered["species_id"].map(personal_counts).fillna(0).astype(int)
+            effective_sort = sort_by
+        else:
+            taxonomy_pending = tax_state in ("waiting", "running")
+            st.info("In de tussentijd zie je de soorten op aantal waarnemingen.")
+    filtered = sort_species_overview(filtered, effective_sort)
     show_species_grid(
         filtered,
         include_personal=personal_ready,
@@ -1299,15 +805,29 @@ if frame is not None:
         seen_here=seen_here,
         key="mijn_ervaring_per_soort",
         pdf_meta=meta,
-        pdf_sort=sort_by,
+        pdf_sort=effective_sort,
         pdf_minimum=minimum_observations,
-        pdf_username=username,
+        pdf_username=result_username,
         personal_ready=personal_ready,
-        grouped=(sort_by != "Aantal waarnemingen"),
+        grouped=(effective_sort != "Aantal waarnemingen"),
+        pdf_available=not taxonomy_pending and all(store().status(k)[0] in ("done", "error") for k in keys.values()),
     )
+
+# Poll only the little status fragment; render cards again only when a stage changes.
+pending = {key: state for key, state in watched.items() if state[0] in ("waiting", "running")}
+if pending:
+    @st.fragment(run_every=2)
+    def poll_background():
+        if run:
+            ensure_run(run)
+        for resume in reschedulers:
+            resume()
+        if any(store().status(key) != state for key, state in pending.items()):
+            st.rerun()
+    poll_background()
 
 st.divider()
 st.caption(
-    "Biodiversiteit Verkenner 1.22 · openbare gegevens van iNaturalist · "
+    "Biodiversiteit Verkenner 1.24 · openbare gegevens van iNaturalist · "
     "je gebruikersnaam wordt alleen gebruikt om openbare waarnemingen te vergelijken."
 )

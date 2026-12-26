@@ -1,6 +1,7 @@
 """Taxonomic grouping and a reusable, per-taxon cache on disk."""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
+from background import ContextExecutor as ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
